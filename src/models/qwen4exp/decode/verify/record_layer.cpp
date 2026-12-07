@@ -226,9 +226,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             hc_pf_next(h, wd[1], wu[1]);
             {   // --exp head_pf=MB: the last layer's first read pulls the head's first rows into L2, which the screen reads first
                 static const int64_t head_pf_mb = basalt::core::exp_flag("head_pf", 0);
-                if (head_pf_mb > 0 && l == g.n_layers - 1 && v_.head_ != nullptr && v_.head_->weights() != nullptr) {
-                    h.pf[3] = v_.head_->weights();
-                    h.pf_bytes[3] = (size_t) head_pf_mb << 20;
+                if (head_pf_mb > 0 && l == g.n_layers - 1 && v_.head_ != nullptr) {
+                    const void* hw = v_.head_->weights() != nullptr ? v_.head_->weights() : v_.head_->i8();
+                    if (hw != nullptr) {
+                        const int64_t mb = head_pf_mb > 32 ? 32 : head_pf_mb;
+                        h.pf[3] = hw;
+                        h.pf_bytes[3] = (size_t) mb << 20;
+                    }
                 }
             }
             hc_fused_read(h, cs);

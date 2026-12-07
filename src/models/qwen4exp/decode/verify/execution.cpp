@@ -23,10 +23,83 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+namespace {
+struct PleEarlyRunner {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread th;
+    bool has = false, stop = false, busy = false, ok = true;
+    std::atomic<bool> done{true};
+    basalt::kernels::PleTable* tbl = nullptr;
+    const uint32_t* rows = nullptr;
+    size_t ntok = 0;
+    float* dst = nullptr;
+    volatile uint32_t* flag_ptr = nullptr;
+    std::string err;
+    ~PleEarlyRunner() {
+        std::string ig;
+        (void) join(ig);
+        if (th.joinable()) {
+            { std::lock_guard<std::mutex> lk(mu); stop = true; }
+            cv.notify_one();
+            th.join();
+        }
+    }
+    void start(basalt::kernels::PleTable* t, const uint32_t* r, size_t n, float* d, volatile uint32_t* fp) {
+        if (!th.joinable()) {
+            th = std::thread([this] {
+                std::unique_lock<std::mutex> lk(mu);
+                for (;;) {
+                    cv.wait(lk, [&] { return has || stop; });
+                    if (stop) return;
+                    has = false;
+                    auto* tt = tbl; const uint32_t* rr = rows; size_t nn = ntok; float* dd = dst; auto* f = flag_ptr;
+                    lk.unlock();
+                    std::string le;
+                    const bool res = tt->gather_batch(rr, nn, dd, le);
+                    if (res) {
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                        basalt::platform::store_fence();
+                        *f = 1;
+                    }
+                    ok = res;
+                    err = std::move(le);
+                    done.store(true, std::memory_order_release);
+                    lk.lock();
+                }
+            });
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            tbl = t; rows = r; ntok = n; dst = d; flag_ptr = fp;
+            ok = true; err.clear();
+            done.store(false, std::memory_order_relaxed);
+            has = true;
+        }
+        busy = true;
+        cv.notify_one();
+    }
+    bool join(std::string& out_err) {
+        if (!busy) return true;
+        while (!done.load(std::memory_order_acquire)) basalt::platform::cpu_relax();
+        busy = false;
+        if (!ok) { out_err = err; return false; }
+        return true;
+    }
+};
+PleEarlyRunner& ple_early_runner() {
+    static PleEarlyRunner r;
+    return r;
+}
+}  // namespace
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -235,16 +308,21 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
     const bool ple_early = (ple_side_ || lb_ == 1) && do_ple;
     if (ple_early) {
-        const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
-            release_gpu_waits(5000);
-            (void) peer_released();
-            return false;
+        static const bool ple_async = basalt::core::exp_flag("ple_async", 1) != 0;
+        if (ple_async && lb_ == 0 && ple_side_) {
+            ple_early_runner().start(ss.ple.table, ple_rows, (size_t) T, h_ple_, (volatile uint32_t*) (h_flag_ + 8));
+        } else {
+            const Clock::time_point tp = Clock::now();
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                release_gpu_waits(5000);
+                (void) peer_released();
+                return false;
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            basalt::platform::store_fence();
+            *(volatile uint32_t*) (h_flag_ + 8) = 1;
+            ms_host += ms_since(tp);
         }
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        basalt::platform::store_fence();
-        *(volatile uint32_t*) (h_flag_ + 8) = 1;
-        ms_host += ms_since(tp);
     }
     fl_.ple_early = ple_early;
     }
@@ -369,6 +447,13 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         ++fl_.k;
     }
     if (dm_ != nullptr && dm_->warm != nullptr) warm_pool_->idle_stop();
+    std::string ple_err;
+    if (!ple_early_runner().join(ple_err)) {
+        release_gpu_waits(5000);
+        (void) peer_released();
+        err = ple_err;
+        return -1;
+    }
     return 1;
 }
 
@@ -410,6 +495,12 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
     // outlives the process - which could leave the GPU in a lost state.  The wait itself stays a blocking sync: polling
     // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
+    const bool ple_ok = ple_early_runner().join(err);
+    if (!ple_ok) {
+        release_gpu_waits(5000);
+        (void) peer_released();
+        return false;
+    }
     const cudaError_t se = cudaStreamSynchronize(cs_);
     gm.mark(-1);
     const bool dm_ok = dm_end(err);
