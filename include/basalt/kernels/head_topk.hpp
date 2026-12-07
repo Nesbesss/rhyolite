@@ -26,4 +26,10 @@ size_t scratch_bytes(int64_t rows, int max_columns);
 void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales,
          const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream);
 
+/// Same contract as `run`, over an i8 bit-plane head (i8_vhead.hpp: contiguous hi6 plane [n_vocab][1536] and low plane
+/// [n_vocab][512]).  When `low == nullptr` (hi6-only draft mode), reads only bits 2..7 (-25% bytes).
+void run_i8p(const uint16_t* x, int columns, int block, int per, const uint8_t* hi6, const uint8_t* low,
+             const float* row_scales, const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch,
+             void* stream);
+
 }  // namespace basalt::kernels::head_topk

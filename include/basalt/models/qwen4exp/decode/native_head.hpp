@@ -47,6 +47,8 @@ public:
     /// The pack's row-scaled int8 head for the W8A8 verify head (prefill/i8_gemm.hpp's plane): codes [n_out][n_in]
     /// then FP32 row scales; null without the pack's head_i8 section.
     const void* i8() const { return i8_; }
+    /// True when `i8()` has been repacked in place into split hi6+lo2 bit planes (i8_vhead.hpp).
+    bool i8_planes() const { return i8_planes_; }
 
 private:
     bool load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err);
@@ -57,6 +59,7 @@ private:
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;
     bool planes_ = false;
+    bool i8_planes_ = false;
     void* i8_ = nullptr;
 };
 

@@ -5,7 +5,9 @@
 // score/id order keys of src/ops/common/cuda/reduce.cuh. The head here is the pack's int8 rows with FP32 row scales in
 // place of FP8 rows with BF16 scales: a code widens to BF16 exactly.
 #include "basalt/kernels/head_topk.hpp"
+#include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q80p.cuh"
 
 #include <cub/block/block_merge_sort.cuh>
 #include <cub/warp/warp_merge_sort.cuh>
@@ -586,6 +588,267 @@ void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes
             }
         }
         launch_pdl(final_merge_kernel, dim3((unsigned) n), dim3(kMergeThreads), 0, s, final_input, final_groups, map, out, stride);
+    }
+}
+
+namespace {
+
+constexpr int kI8pRows = 128;
+constexpr int kI8pWarps = 8;
+constexpr int kI8pNb = kHidden / 32;   // 64 blocks of 32 weights
+using WarpSort4 = cub::WarpMergeSort<uint64_t, 4, 32>;
+
+template <bool Hi6Only>
+__global__ __launch_bounds__(kI8pWarps * 32, 2) void topk_i8p_kernel(const __nv_bfloat16* __restrict__ hidden, Map map,
+                                                                     const uint8_t* __restrict__ hi6,
+                                                                     const uint8_t* __restrict__ low,
+                                                                     const float* __restrict__ row_scales,
+                                                                     const int32_t* __restrict__ row_ids,
+                                                                     int valid_rows,
+                                                                     uint64_t* __restrict__ partial_keys,
+                                                                     int producer_groups, int columns) {
+    union Reuse {
+        int4 sx[8][2][kI8pNb];
+        typename WarpSort4::TempStorage sort[kI8pWarps];
+    };
+    __shared__ __align__(16) Reuse sh;
+    __shared__ float scores[8][kI8pRows];
+    __shared__ float sa_s[8];
+    __shared__ int suma_i_s[8];
+    __shared__ float suma_f_s[8];
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int producer = (int) blockIdx.x;
+    const int row_begin = producer * kI8pRows;
+
+    pdl_wait();
+
+    // Warp c quantizes column c (BF16 -> row-scaled int8) into sh.sx[c] in 2 L1-cached passes (low reg pressure).
+    if (warp < columns) {
+        const __nv_bfloat16* xr = hidden + (int64_t) map.row(warp) * kHidden;
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int b = lane + 32 * i;
+            const uint4* vp = reinterpret_cast<const uint4*>(xr + b * 32);
+#pragma unroll
+            for (int c4 = 0; c4 < 4; ++c4) {
+                const uint4 u = vp[c4];
+                const unsigned ws[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ws[w]));
+                    amax = fmaxf(amax, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+                }
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float sc = amax / 127.0f;
+        const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+        int sum_a = 0;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int b = lane + 32 * i;
+            const uint4* vp = reinterpret_cast<const uint4*>(xr + b * 32);
+            int q[8];
+#pragma unroll
+            for (int c4 = 0; c4 < 4; ++c4) {
+                const uint4 u = vp[c4];
+                const unsigned ws[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                for (int p2 = 0; p2 < 2; ++p2) {
+                    const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ws[2 * p2]));
+                    const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ws[2 * p2 + 1]));
+                    const int q0 = max(-127, min(127, __float2int_rn(fa.x * inv)));
+                    const int q1 = max(-127, min(127, __float2int_rn(fa.y * inv)));
+                    const int q2 = max(-127, min(127, __float2int_rn(fb.x * inv)));
+                    const int q3 = max(-127, min(127, __float2int_rn(fb.y * inv)));
+                    const uint32_t pk = (uint32_t) (uint8_t) q0 | ((uint32_t) (uint8_t) q1 << 8) |
+                                        ((uint32_t) (uint8_t) q2 << 16) | ((uint32_t) (uint8_t) q3 << 24);
+                    const int wi = c4 * 2 + p2;
+                    q[wi] = (int) pk;
+                    if constexpr (Hi6Only) sum_a = DP4A(q[wi], 0x01010101, sum_a);
+                }
+            }
+            sh.sx[warp][0][b] = make_int4(q[0], q[1], q[2], q[3]);
+            sh.sx[warp][1][b] = make_int4(q[4], q[5], q[6], q[7]);
+        }
+        if constexpr (Hi6Only) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum_a += __shfl_xor_sync(0xffffffffu, sum_a, o);
+        }
+        if (lane == 0) {
+            sa_s[warp] = sc;
+            if constexpr (Hi6Only) {
+                suma_i_s[warp] = sum_a;
+                suma_f_s[warp] = (float) sum_a;
+            }
+        }
+    }
+    __syncthreads();
+
+    auto safe_head = [&](int lr) -> int {
+        const int r = row_begin + lr;
+        if (r >= valid_rows) return 0;
+        const int h = head_row(row_ids, r);
+        return h >= 0 ? h : 0;
+    };
+
+    struct RowBuf {
+        uint4 nib[2];
+        uint2 top[2];
+        uint2 low[2];
+        float sw;
+    };
+    auto load_row = [&](int hrow, RowBuf& rb) {
+        const uint8_t* hp = hi6 + (size_t) hrow * (size_t) (24 * kI8pNb);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int b = lane + 32 * i;
+            rb.nib[i] = __ldcs(reinterpret_cast<const uint4*>(hp) + b);
+            rb.top[i] = __ldcs(reinterpret_cast<const uint2*>(hp + 16 * kI8pNb) + b);
+            if constexpr (!Hi6Only) {
+                const uint8_t* lp = low + (size_t) hrow * (size_t) (8 * kI8pNb);
+                rb.low[i] = __ldcs(reinterpret_cast<const uint2*>(lp) + b);
+            }
+        }
+        if (lane == 0) rb.sw = __ldg(row_scales + hrow);
+    };
+
+    RowBuf cur, nxt;
+    load_row(safe_head(warp), cur);
+#pragma unroll 1
+    for (int lr = warp; lr < kI8pRows; lr += kI8pWarps) {
+        if (lr + kI8pWarps < kI8pRows) load_row(safe_head(lr + kI8pWarps), nxt);
+        int acc[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) acc[c] = 0;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int b = lane + 32 * i;
+            const uint32_t nb[4] = {cur.nib[i].x, cur.nib[i].y, cur.nib[i].z, cur.nib[i].w};
+            const uint32_t tp[2] = {cur.top[i].x, cur.top[i].y};
+            int w[8];
+            if constexpr (Hi6Only) {
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    uint32_t h0, h1;
+                    q80p::hi6(nb[p], tp[p >> 1], p, h0, h1);
+                    w[2 * p] = (int) h0;
+                    w[2 * p + 1] = (int) h1;
+                }
+            } else {
+                const uint32_t lw[2] = {cur.low[i].x, cur.low[i].y};
+#pragma unroll
+                for (int p = 0; p < 4; ++p) q80p::codes(nb[p], tp[p >> 1], lw[p >> 1], p, w[2 * p], w[2 * p + 1]);
+            }
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                if (c < columns) {
+                    const int4 a0 = sh.sx[c][0][b];
+                    const int4 a1 = sh.sx[c][1][b];
+                    int u = acc[c];
+                    u = DP4A(w[0], a0.x, u);
+                    u = DP4A(w[1], a0.y, u);
+                    u = DP4A(w[2], a0.z, u);
+                    u = DP4A(w[3], a0.w, u);
+                    u = DP4A(w[4], a1.x, u);
+                    u = DP4A(w[5], a1.y, u);
+                    u = DP4A(w[6], a1.z, u);
+                    u = DP4A(w[7], a1.w, u);
+                    acc[c] = u;
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if (c < columns) {
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) acc[c] += __shfl_xor_sync(0xffffffffu, acc[c], o);
+            }
+        }
+        const float sw = __shfl_sync(0xffffffffu, cur.sw, 0);
+        if (lane < columns) {
+            int u = acc[0];
+#pragma unroll
+            for (int c = 1; c < 8; ++c) {
+                if (lane == c) u = acc[c];
+            }
+            float val;
+            if constexpr (Hi6Only) {
+                const int mid_i = 4 * u - 126 * suma_i_s[lane];
+                val = ((float) mid_i - 0.5f * suma_f_s[lane]) * (sa_s[lane] * sw);
+            } else {
+                val = __fmul_rn(__fmul_rn((float) u, sa_s[lane]), sw);
+            }
+            scores[lane][lr] = val;
+        }
+        cur = nxt;
+    }
+    __syncthreads();
+
+    if (warp < columns) {
+        uint64_t keys[4] = {};
+#pragma unroll
+        for (int item = 0; item < 4; ++item) {
+            const int lr = lane * 4 + item;
+            const int r = row_begin + lr;
+            const int head = r < valid_rows ? head_row(row_ids, r) : -1;
+            if (head >= 0) keys[item] = order_key(scores[warp][lr], head);
+        }
+        WarpSort4(sh.sort[warp]).Sort(keys, Greater{});
+#pragma unroll
+        for (int item = 0; item < 4; ++item) {
+            const int rank = lane * 4 + item;
+            if (rank < kTop)
+                partial_keys[((int64_t) warp * producer_groups + producer) * kTop + rank] = keys[item];
+        }
+    }
+}
+
+}  // namespace
+
+void run_i8p(const uint16_t* x, int columns, int block, int per, const uint8_t* hi6, const uint8_t* low,
+             const float* row_scales, const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch,
+             void* stream) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int producers = (int) ((rows + kI8pRows - 1) / kI8pRows);
+    const int merge = (producers + kMergeFanIn - 1) / kMergeFanIn;
+    const int secondary = merge > kMergeFanIn ? (merge + kMergeFanIn - 1) / kMergeFanIn : 0;
+    for (int first = 0; first < columns; first += 8) {
+        const int n = columns - first < 8 ? columns - first : 8;
+        uint64_t* partial = static_cast<uint64_t*>(scratch);
+        uint64_t* merged = partial + (size_t) producers * n * kTop;
+        uint64_t* sec = merged + (size_t) merge * n * kTop;
+        const Map map{first, block, per};
+        if (low == nullptr) {
+            launch_pdl(topk_i8p_kernel<true>, dim3((unsigned) producers), dim3(kI8pWarps * 32), (size_t) 0, s,
+                       reinterpret_cast<const __nv_bfloat16*>(x), map, hi6, low, row_scales, row_ids, (int) rows,
+                       partial, producers, n);
+        } else {
+            launch_pdl(topk_i8p_kernel<false>, dim3((unsigned) producers), dim3(kI8pWarps * 32), (size_t) 0, s,
+                       reinterpret_cast<const __nv_bfloat16*>(x), map, hi6, low, row_scales, row_ids, (int) rows,
+                       partial, producers, n);
+        }
+        const uint64_t* final_input = partial;
+        int final_groups = producers;
+        if (producers > kMergeFanIn) {
+            launch_pdl(reduce_kernel, dim3((unsigned) merge, (unsigned) n), dim3(kMergeThreads), (size_t) 0, s,
+                       (const uint64_t*) partial, merged, producers, merge);
+            final_input = merged;
+            final_groups = merge;
+            if (secondary != 0) {
+                launch_pdl(reduce_kernel, dim3((unsigned) secondary, (unsigned) n), dim3(kMergeThreads), (size_t) 0, s,
+                           (const uint64_t*) merged, sec, merge, secondary);
+                final_input = sec;
+                final_groups = secondary;
+            }
+        }
+        launch_pdl(final_merge_kernel, dim3((unsigned) n), dim3(kMergeThreads), (size_t) 0, s,
+                   final_input, final_groups, map, out, stride);
     }
 }
 

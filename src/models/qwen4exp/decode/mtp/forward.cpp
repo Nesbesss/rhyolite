@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/kernels/i8_vhead.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 
 namespace basalt::core {
@@ -354,7 +355,12 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             return true;
         if (head_->i8() != nullptr) {   // the int8 rows (W8A8, the activations rounded once): the subset's read in place
             w8a8_quantize(sample_, xq_, (int) N, T, cs);
-            if (sub)
+            if (head_->i8_planes()) {
+                if (sub)
+                    w8a8_head_i8p_rows(head_->i8(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, T, head_logits_, cs);
+                else
+                    w8a8_head_i8p_exact(head_->i8(), (int) N, (int) n_vocab_, xq_, T, head_logits_, cs);
+            } else if (sub)
                 w8a8_head_rows(head_->i8(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, T, head_logits_, cs);
             else
                 w8a8_head(head_->i8(), (int) N, (int) n_vocab_, xq_, T, head_logits_, cs);
