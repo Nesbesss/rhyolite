@@ -58,11 +58,20 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
-        // each step lands at its window count, whether or not the copies are done (the window waits for them): which
-        // experts the GPU computes and which the CPU does round differently, so a swap landing when a copy happens to
-        // finish would change a row's bits from run to run
-        if (ba_job) ba_join();
-        {
+        // each step lands at its window count under --reproducible; otherwise poll xq_stage==2 non-blocking so the GPU
+        // never stalls waiting on background swap staging or PCIe DMA (victims stay kNotResident on CPU meanwhile).
+        static const bool nonblock_swap = basalt::core::exp_flag("nonblock_swap", 1) != 0;
+        static const bool pipe_swap = basalt::core::exp_flag("pipe_swap", 0) != 0;
+        if (nonblock_swap && !o.reproducible && xq_stage == 2) {
+            if (!ba_job || ba_thr.finished()) {
+                if (ba_job) ba_join();
+                if (cudaEventQuery(adapt_ev) == cudaSuccess) {
+                    ok = xq_advance(true);
+                    acted = true;
+                }
+            }
+        } else {
+            if (ba_job) ba_join();
             if (xq_stage != 0) {
                 const int was = xq_stage;
                 ok = xq_advance(true);
@@ -74,25 +83,38 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                         ba_job = true;
                     }
                 acted = true;
-            } else if (ba_win % o.adapt_every == 0) {
-                const int64_t np0 = xq_noplace;
-                ok = xq_round();
-                ba_swaps += (int64_t) xq.size();
-                ba_noplace += xq_noplace - np0;
-                ++ba_rounds;
-                acted = true;
             }
+        }
+        if (ok && xq_stage == 0 && (pipe_swap || !acted) && ba_win % o.adapt_every == 0) {
+            const int64_t np0 = xq_noplace;
+            ok = xq_round();
+            ba_swaps += (int64_t) xq.size();
+            ba_noplace += xq_noplace - np0;
+            ++ba_rounds;
+            // Without D2H evictions (--mmap-experts), xq_stage 1 queues nothing on GPU: skip the idle window.
+            static const bool fast_mmap_stage = basalt::core::exp_flag("fast_mmap_stage", 1) != 0;
+            if (fast_mmap_stage && ok && xq_stage == 1 && !xq.empty() &&
+                std::none_of(xq.begin(), xq.end(), [](const XSwap& x) { return x.xchg; })) {
+                ok = xq_advance(true);
+                if (ok && xq_stage == 2)
+                    if (std::function<void()> copies = ver.take_post_launch()) {
+                        ba_thr.run(std::move(copies));
+                        ba_job = true;
+                    }
+            }
+            acted = true;
         }
         std::string perr;
         if (ok && acted && !ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
         if (!ok) { e = "an adaptive refill failed"; return false; }
         ba_ms += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
-        if (ba_win % 2000 == 0 && ba_win > 0) {   // the swap rate and the hit rate over the last 2000 windows
+        static const int64_t log_every = std::max<int64_t>(100, (int64_t) basalt::core::exp_flag("adapt_log_every", 2000.0));
+        if (ba_win % log_every == 0 && ba_win > 0) {   // the swap rate and the hit rate over the last log_every windows
             const int64_t h = drive.d.cache_hits, m = drive.d.multi_misses;
             basalt::log::info("basalt batch adapt", "window %lld: %lld swaps in %lld rounds, VRAM hits %.2f and CPU "
                                  "experts %.2f per layer-window", (long long) ba_win, (long long) (ba_swaps - ba_swaps_l),
-                         (long long) (ba_rounds - ba_rounds_l), (double) (h - ba_h_l) / (2000.0 * g.n_layers),
-                         (double) (m - ba_m_l) / (2000.0 * g.n_layers));
+                         (long long) (ba_rounds - ba_rounds_l), (double) (h - ba_h_l) / ((double) log_every * g.n_layers),
+                         (double) (m - ba_m_l) / ((double) log_every * g.n_layers));
             ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m;
         }
     }

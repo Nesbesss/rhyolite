@@ -143,6 +143,8 @@ public:
     /// The blob of `(layer, expert)` when it sits in RAM already (no read, no count), else null.  Valid during a verify
     /// window: the places move only between windows.
     virtual const uint8_t* resident_blob(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
+    /// A read-only pointer into a file-backed mapping without accounting side effects, for cache warming.
+    virtual const uint8_t* mapped_blob_ro(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
 
     /// Whether `blob(layer, expert)` lies in page-locked, CUDA-registered memory, so an asynchronous host-to-device
     /// copy can DMA it directly (no staging copy on the CPU).
@@ -383,6 +385,7 @@ public:
 
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     const uint8_t* resident_blob(int64_t layer, int64_t expert) const override;
+    const uint8_t* mapped_blob_ro(int64_t layer, int64_t expert) const override { return mapped_blob(layer, expert); }
     void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const override;
     bool pinned(int64_t layer, int64_t expert) const override;
     bool file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const override;

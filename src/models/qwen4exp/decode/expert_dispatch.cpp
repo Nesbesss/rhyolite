@@ -1,4 +1,5 @@
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
+#include "basalt/core/diag.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
@@ -112,9 +113,24 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if ((int64_t) d.fetch_groups.size() <= d.layers) d.fetch_groups.resize((size_t) d.layers + 1, 0);
     d.fetch_groups[(size_t) d.layers] = 0;
     const auto c0 = std::chrono::steady_clock::now();
-    if (!d.usage.empty())
-        for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+    if (!d.usage.empty()) {
+        static const int ucap = (int) basalt::core::exp_flag("usage_cap", 0.0);
+        float* row_u = d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
+        if (ucap <= 0) {
+            for (int64_t i = 0; i < n_tok * k; ++i)
+                if (ids[i] >= 0 && ids[i] < d.n_expert) row_u[(size_t) ids[i]] += 1.0f;
+        } else {
+            const int64_t ntot = n_tok * k;
+            for (int64_t i = 0; i < ntot; ++i) {
+                const int32_t e = ids[i];
+                if (e < 0 || e >= d.n_expert) continue;
+                int seen = 0;
+                for (int64_t j = 0; j < i; ++j)
+                    if (ids[j] == e) ++seen;
+                if (seen < ucap) row_u[(size_t) e] += 1.0f;
+            }
+        }
+    }
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;

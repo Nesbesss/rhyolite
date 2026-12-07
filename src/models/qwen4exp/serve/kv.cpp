@@ -113,6 +113,58 @@ bool QfnEngine::move_routed_below(int64_t first, const char* why, std::string& e
     return true;
 }
 
+bool QfnEngine::rescue_tail_mmap(int64_t first, std::string& e) {
+    if (multi_gpu || !xq_across || src.complement_ready() || first <= 0 || first >= xcache.slots()) return true;
+    const auto t0 = Clock::now();
+    const size_t blob = (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(0);
+    struct Item { float sc; int32_t rk; size_t idx; int32_t slot; };
+    std::vector<Item> tail, head;
+    tail.reserve((size_t) (xcache.slots() - first));
+    head.reserve((size_t) first);
+    for (size_t i = 0; i < host_res.size(); ++i) {
+        const int32_t sl = host_res[i];
+        if (sl < 0) continue;
+        const int32_t rk = prof_rank.empty() ? (int32_t) i : prof_rank[i];
+        const Item it{expert_vict_score(i), rk, i, sl};
+        if (sl >= first) tail.push_back(it);
+        else head.push_back(it);
+    }
+    const size_t n = std::min(tail.size(), head.size());
+    if (n == 0) return true;
+    std::sort(tail.begin(), tail.end(), [](const Item& a, const Item& b) {
+        return a.sc != b.sc ? a.sc > b.sc : a.rk < b.rk;
+    });
+    std::partial_sort(head.begin(), head.begin() + (ptrdiff_t) n, head.end(), [](const Item& a, const Item& b) {
+        return a.sc != b.sc ? a.sc < b.sc : a.rk > b.rk;
+    });
+    int64_t moved = 0;
+    for (size_t k = 0; k < n; ++k) {
+        const Item& hot = tail[k];
+        const Item& cold = head[k];
+        const bool better = hot.sc != cold.sc ? (hot.sc > cold.sc) : (hot.rk < cold.rk);
+        if (!better) break;
+        if (cudaMemcpyAsync(xcache.device_slot(cold.slot), xcache.device_slot(hot.slot), blob,
+                            cudaMemcpyDeviceToDevice, adapt_stream) != cudaSuccess) {
+            e = std::string("kv_rescue D2D copy: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        // Swap slot ownership: hot moves below `first`, cold gets evicted when caller drops slots >= first.
+        host_res[hot.idx] = cold.slot;
+        host_res[cold.idx] = hot.slot;
+        ++moved;
+    }
+    if (moved > 0) {
+        if (cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
+            e = std::string("kv_rescue sync: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        basalt::log::info("basalt batch", "elastic KV rescue: moved %lld hot experts below slot %lld (%.2f ms)",
+                          (long long) moved, (long long) first,
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    }
+    return true;
+}
+
 bool QfnEngine::kv_drain(std::string& e) {
     if (!ver.wait_commit(e)) return false;
     apply_pending(true);
@@ -143,22 +195,44 @@ bool QfnEngine::cache_regrow(std::string& e) {
         return host_res[(size_t) j] < 0 && (!src.complement_ready() || src.has_resident(l, ex)) &&
                !(peer.valid() && peer.has(l, ex));
     };
+    static const bool kv_rescue = basalt::core::exp_flag("kv_rescue", 0.0) != 0.0;
+    const bool refill_hot = kv_rescue && xq_across && !src.complement_ready() && !multi_gpu;
+    std::vector<std::pair<float, int64_t>> hot_miss;
+    size_t hm_at = 0;
+    if (refill_hot) {
+        for (int64_t j = 0; j < (int64_t) host_res.size(); ++j)
+            if (usable(j)) hot_miss.emplace_back(expert_vict_score((size_t) j), j);
+        std::sort(hot_miss.begin(), hot_miss.end(), [&](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            const int32_t ra = prof_rank.empty() ? 0 : prof_rank[(size_t) a.second];
+            const int32_t rb = prof_rank.empty() ? 0 : prof_rank[(size_t) b.second];
+            return ra < rb;
+        });
+    }
     std::vector<std::pair<int32_t, int32_t>> keep_out;
     std::string ferr;
     for (const auto& [i, slot] : vram_evicted) {
         if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
-        const int64_t layer = i / g.n_expert;
-        int64_t pick = usable(i) ? i : -1;
+        int64_t pick = -1;
+        if (refill_hot) {
+            while (hm_at < hot_miss.size() && !usable(hot_miss[hm_at].second)) ++hm_at;
+            if (hm_at < hot_miss.size()) pick = hot_miss[hm_at++].second;
+        }
         if (pick < 0) {
-            float best = -1.0f;
-            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                const int64_t j = layer * g.n_expert + ex;
-                if (!usable(j)) continue;
-                const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) j];
-                if (u > best) { best = u; pick = j; }
+            const int64_t layer = i / g.n_expert;
+            pick = usable(i) ? i : -1;
+            if (pick < 0) {
+                float best = -1.0f;
+                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                    const int64_t j = layer * g.n_expert + ex;
+                    if (!usable(j)) continue;
+                    const float u = expert_vict_score((size_t) j);
+                    if (u > best) { best = u; pick = j; }
+                }
             }
         }
         if (pick < 0) continue;
+        const int64_t layer = pick / g.n_expert;
         const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
         if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
                 (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer))) {
@@ -402,6 +476,8 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         const int64_t cache_before = xcache.mapped_bytes();
         if (keep >= cache_before) return fail_room();
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
+        static const bool kv_rescue_s = basalt::core::exp_flag("kv_rescue", 0.0) != 0.0;
+        if (kv_rescue_s && !rescue_tail_mmap(xcache.slots_after_shrink(keep), e)) return false;
         if (!xcache.shrink(keep, e)) return false;
         if (xcache.mapped_bytes() >= cache_before) return fail_room();
         const int64_t live = xcache.slots();

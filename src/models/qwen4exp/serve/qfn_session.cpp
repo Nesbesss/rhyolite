@@ -392,7 +392,10 @@ Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     std::string err;
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
-    if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
+    if (!reading_) {
+        read_from_zero_ = (r.pos == 0);
+        if (!e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
+    }
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
     if (stopped == 0) return {};
@@ -412,8 +415,18 @@ void QfnSession::end_prompt() {
     if (!e_.drive.d.usage.empty() && e_.stages.empty()) {
         std::vector<uint32_t> hist;
         int64_t hist_tokens = 0;
-        if (e_.sp.route_hist_take(hist, hist_tokens) && e_.slots_running_ <= 1)
-            seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.g.n_expert, e_.peer);
+        if (e_.sp.route_hist_take(hist, hist_tokens) && e_.slots_running_ <= 1) {
+            const bool shifted = seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.g.n_expert,
+                                                        e_.peer, !read_from_zero_, &e_.u_slow);
+            e_.sync_prev_after_seed();
+            static const bool adapt_on_prompt = basalt::core::exp_flag("adapt_on_prompt", 1) != 0;
+            if (adapt_on_prompt && (read_from_zero_ || hist_tokens >= 512 || shifted) && e_.batch_adapt && e_.xq_stage == 0 && e_.o.adapt_every > 1)
+                e_.ba_win = (e_.ba_win / e_.o.adapt_every + 1) * e_.o.adapt_every - 1;
+        } else if (e_.slots_running_ <= 1) {
+            static const bool adapt_on_short = basalt::core::exp_flag("adapt_on_short", 0) != 0;
+            if (adapt_on_short && e_.batch_adapt && e_.xq_stage == 0 && e_.o.adapt_every > 1)
+                e_.ba_win = (e_.ba_win / e_.o.adapt_every + 1) * e_.o.adapt_every - 1;
+        }
     }
 }
 

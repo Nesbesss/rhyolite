@@ -142,8 +142,9 @@ ConvStateSizes conv_state_sizes(const basalt::core::ModelGeometry& g, const basa
 bool checkpoint_save(ConvCheckpoint& c, const basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
-void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer);
+bool seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
+                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer,
+                            bool continuation = false, std::vector<float>* u_slow = nullptr);
 
 
 class QfnSession;
@@ -298,6 +299,13 @@ private:
     // the margin (a layer's peer share, not the step's, sets how late the peer is)
     static constexpr float promote_load = 0.0f;
     std::vector<int32_t> prof_rank{};
+    std::vector<float> u_slow{};
+    std::vector<float> u_prev{};
+    void sync_slow_usage();
+    void sync_prev_after_seed();
+    float expert_prior(size_t i) const;
+    float expert_vict_score(size_t i) const;
+    bool rescue_tail_mmap(int64_t first, std::string& e);
     bool adapt_fast{};
     float fast_decay{};
     struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
@@ -316,6 +324,51 @@ private:
     uint32_t xq_no{};
     bool xq_words{};
     uint32_t* xq_pin{};
+    // Write-combined pinned ring buffer so --mmap-experts adaptive swaps copy via ba_thr + async pinned DMA
+    // instead of stalling the decode thread with synchronous pageable cudaMemcpyAsync.
+    struct MmapStage {
+        static constexpr int kSlots = 64;
+        uint8_t* pin = nullptr;
+        size_t stride = 0;
+        int dev = 0;
+        uint32_t cur = 0;
+        bool tried = false;
+        cudaEvent_t ev[kSlots] = {};
+        bool used[kSlots] = {};
+        MmapStage() = default;
+        MmapStage(const MmapStage&) = delete;
+        MmapStage& operator=(const MmapStage&) = delete;
+        ~MmapStage() {
+            for (int i = 0; i < kSlots; ++i)
+                if (ev[i] != nullptr) cudaEventDestroy(ev[i]);
+            if (pin != nullptr) cudaFreeHost(pin);
+        }
+        bool ensure(size_t max_bytes) {
+            if (pin != nullptr) return max_bytes <= stride;
+            if (tried || max_bytes == 0) return false;
+            tried = true;
+            if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+            const size_t st = (max_bytes + 4095u) & ~size_t(4095u);
+            void* p = nullptr;
+            if (cudaHostAlloc(&p, st * (size_t) kSlots, cudaHostAllocWriteCombined | cudaHostAllocPortable) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            for (int i = 0; i < kSlots; ++i) {
+                if (cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                    cudaGetLastError();
+                    for (int j = 0; j < i; ++j) { cudaEventDestroy(ev[j]); ev[j] = nullptr; }
+                    cudaFreeHost(p);
+                    return false;
+                }
+                used[i] = false;
+            }
+            pin = static_cast<uint8_t*>(p);
+            stride = st;
+            cur = 0;
+            return true;
+        }
+    } xq_stage_buf{};
     cudaEvent_t p2p_ev{};
     bool xq_unsettled{};
     std::vector<std::pair<int32_t, int32_t>> xq_released{};
@@ -444,7 +497,36 @@ private:
     int pcie_num_of(double f);
     basalt::core::Verifier& stage_verb(int st);
     bool fixed_experts(basalt::core::VerifyHits& h, int dev);
-    void res_upload();
+    struct ResPinRing {
+        static constexpr int kSlots = 4;
+        int32_t* buf[kSlots] = {};
+        size_t cap = 0;
+        uint32_t cur = 0;
+        bool failed = false;
+        ResPinRing() = default;
+        ResPinRing(const ResPinRing&) = delete;
+        ResPinRing& operator=(const ResPinRing&) = delete;
+        ~ResPinRing() {
+            for (int i = 0; i < kSlots; ++i)
+                if (buf[i] != nullptr) cudaFreeHost(buf[i]);
+        }
+        int32_t* next(size_t n) {
+            if (failed || n == 0) return nullptr;
+            if (n > cap) {
+                for (int i = 0; i < kSlots; ++i) {
+                    if (buf[i] != nullptr) { cudaFreeHost(buf[i]); buf[i] = nullptr; }
+                    if (cudaHostAlloc((void**) &buf[i], n * sizeof(int32_t), cudaHostAllocWriteCombined) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        failed = true;
+                        return nullptr;
+                    }
+                }
+                cap = n;
+            }
+            return buf[(cur++) & (kSlots - 1)];
+        }
+    } res_pin_ring{};
+    void res_upload(bool async_ok = false);
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);
     void rank_swaps(std::vector<Swap>& swaps, bool across);

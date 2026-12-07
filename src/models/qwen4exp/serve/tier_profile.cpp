@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/tier_profile.cpp - tier profile operations.
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 
@@ -10,6 +11,12 @@ namespace basalt::models::qwen4exp::serve {
 // still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
 void QfnEngine::save_profile(const char* why) {
     if (heat.empty()) return;
+    static const int64_t min_win = (int64_t) std::max(0.0, basalt::core::exp_flag("safe_profile_min_win", 0.0));
+    if (min_win > 0 && ba_win < min_win) {
+        basalt::log::info("basalt serve", "skipping expert profile save (%s: only %lld < %lld windows)",
+                          why, (long long) ba_win, (long long) min_win);
+        return;
+    }
     std::vector<uint8_t> resident(host_res.size(), 0);
     for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
     for (const auto& p : pending) resident[(size_t) p.first] = 1;

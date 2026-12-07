@@ -115,6 +115,7 @@ private:
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
+    bool read_from_zero_ = true;   ///< true when the open prompt read began at pos 0 (fresh conversation)
 };
 
 }  // namespace basalt::models::qwen4exp::serve
