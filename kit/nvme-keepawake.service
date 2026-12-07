@@ -1,0 +1,16 @@
+[Unit]
+Description=Read-only NVMe keepawake for Rhyolite (prevents idle read-throttle quirks)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=__USER__
+Group=__GROUP__
+Nice=5
+ExecStartPre=/bin/sh -c 'f=__LOG_PATH__; [ -f "$f" ] && [ "$(stat -c%%s "$f")" -gt 2097152 ] && tail -n 5000 "$f" > "$f.tmp" && mv "$f.tmp" "$f" || true'
+ExecStart=/usr/bin/python3 /usr/local/bin/nvme-keepawake.py __MODEL_PATH__ __LOG_PATH__
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Apply NVIDIA Blackwell GPU and NVMe latency tuning for Rhyolite
+After=nvidia-persistenced.service multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/rtx-blackwell-tune
+ExecStart=/usr/bin/python3 /usr/local/sbin/rtx-blackwell-tune.py
+ExecStop=/usr/bin/python3 /usr/local/sbin/rtx-blackwell-tune.py --reset
+
+[Install]
+WantedBy=multi-user.target
