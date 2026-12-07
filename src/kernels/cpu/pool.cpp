@@ -19,6 +19,10 @@
 
 namespace basalt::kernels::cpu {
 
+#if defined(BASALT_ARCH_X86)
+extern std::atomic<uint64_t> g_nvfp4_batch_epoch;
+#endif
+
 namespace {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
@@ -629,6 +633,9 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
 }
 
 int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int nb, double& gu_share) {
+#if defined(BASALT_ARCH_X86)
+    g_nvfp4_batch_epoch.fetch_add(1, std::memory_order_relaxed);
+#endif
     mjobs_ = jobs;
     nfmt_ = &f;
     const int threads = active_.load(std::memory_order_relaxed) + 1;
@@ -671,6 +678,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     pend_t0_ = std::chrono::steady_clock::now();
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
     idle_stop();
+    compute_busy_.store(true, std::memory_order_release);
     if (n_groups_ > 0) {
         // each group's share of the rows in its own list, the same parts per expert in each
         const int G = n_groups_;
@@ -709,6 +717,7 @@ void ExpertPool::finish_split_multi_native() {
     if (pend_tasks_ > 0) {
         drain(-1, pend_epoch_);
         wait_done(pend_tasks_);
+        compute_busy_.store(false, std::memory_order_release);
         hstate_.store(kIdle, std::memory_order_relaxed);
         hstate_ms_.store(now_ms(), std::memory_order_relaxed);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
@@ -717,6 +726,8 @@ void ExpertPool::finish_split_multi_native() {
         multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
         mode_ = 0;
         pend_tasks_ = 0;
+    } else {
+        compute_busy_.store(false, std::memory_order_release);
     }
     if (batch_held_.exchange(false, std::memory_order_acq_rel)) batch_gate_.release();
 }
@@ -730,6 +741,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 
 void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
+    compute_busy_.store(true, std::memory_order_release);
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
@@ -741,6 +753,7 @@ void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMult
         ms_multi_gu += ms * gu_share;
         ms_multi_down += ms * (1.0 - gu_share);
     }
+    compute_busy_.store(false, std::memory_order_release);
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
     mode_ = 0;
 }

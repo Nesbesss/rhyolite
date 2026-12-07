@@ -86,6 +86,8 @@ public:
     ExpertPool& operator=(const ExpertPool&) = delete;
 
     int workers() const { return n_; }
+    /// True while a native expert compute batch is running (excludes idle L3 warming).
+    bool compute_busy() const noexcept { return compute_busy_.load(std::memory_order_relaxed); }
     /// How many of the workers take work.  The rest stay parked and never claim.
     int active_workers() const { return active_.load(std::memory_order_relaxed); }
     /// Change the active worker count live, clamped to 1..workers(); returns the count in effect.  The threads stay as
@@ -237,6 +239,7 @@ private:
     alignas(64) std::atomic<uint32_t> parked_{0};
     alignas(64) std::atomic<uint32_t> epoch_{0};
     alignas(64) std::atomic<bool> stop_{false};
+    alignas(64) std::atomic<bool> compute_busy_{false};
     // The sleep after `kSpinBeforeSleep`.  `sleepers_` is how `publish` knows whether anyone needs waking, so the
     // token path pays one uncontended load per publish and never takes the mutex while the workers spin.
     alignas(64) std::atomic<uint32_t> sleepers_{0};

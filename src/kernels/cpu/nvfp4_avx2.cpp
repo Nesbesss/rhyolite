@@ -8,6 +8,7 @@
 
 #include <immintrin.h>
 
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -20,6 +21,8 @@
 #include "nvfp4_avx2_rows.inc"
 
 namespace basalt::kernels::cpu {
+
+std::atomic<uint64_t> g_nvfp4_batch_epoch{1};
 
 bool nvfp4_256_fits(int n_embd, int n_ff) noexcept {
     return n_embd % QK_NVFP4 == 0 && n_ff % QK_NVFP4 == 0 && n_embd <= kMaxN && n_ff <= kMaxN;

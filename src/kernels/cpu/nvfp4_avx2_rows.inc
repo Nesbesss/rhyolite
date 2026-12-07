@@ -11,7 +11,10 @@
 // and row the arithmetic is the ggml dot's: the same int32 sums per sub-block, the same fp32 products d_y * scale, the
 // same two accumulators and the same final reduction, so results are bitwise equal.
 
+#include <atomic>
+
 namespace basalt::kernels::cpu {
+extern std::atomic<uint64_t> g_nvfp4_batch_epoch;
 namespace {
 
 // UE4M3 scale as ggml's dot decodes it (nvfp4_scale in ggml_cpu_dots.c), one entry per 7-bit code.  Built at compile
@@ -67,16 +70,22 @@ struct Blk {
 inline Blk decode(const block_nvfp4* x) {
     const __m128i v128 = _mm_loadu_si128((const __m128i*) kvalues_fp4);
     const __m256i values = _mm256_inserti128_si256(_mm256_castsi128_si256(v128), v128, 1);
+#if !BASALT_NVFP4_VNNI_INT8
+    const __m128i a128 = _mm_abs_epi8(v128);
+    const __m256i abs_values = _mm256_inserti128_si256(_mm256_castsi128_si256(a128), a128, 1);
+#endif
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i q = _mm256_loadu_si256((const __m256i*) x->qs);
     const __m256i lo = _mm256_and_si256(q, m4b);
     const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
+    const __m256i ia = _mm256_unpacklo_epi64(lo, hi);
+    const __m256i ib = _mm256_unpackhi_epi64(lo, hi);
     Blk b;
-    b.wa = _mm256_shuffle_epi8(values, _mm256_unpacklo_epi64(lo, hi));
-    b.wb = _mm256_shuffle_epi8(values, _mm256_unpackhi_epi64(lo, hi));
+    b.wa = _mm256_shuffle_epi8(values, ia);
+    b.wb = _mm256_shuffle_epi8(values, ib);
 #if !BASALT_NVFP4_VNNI_INT8
-    b.aa = _mm256_sign_epi8(b.wa, b.wa);
-    b.ab = _mm256_sign_epi8(b.wb, b.wb);
+    b.aa = _mm256_shuffle_epi8(abs_values, ia);
+    b.ab = _mm256_shuffle_epi8(abs_values, ib);
 #endif
     const float s0 = kLut.v[x->d[0] & 0x7F], s1 = kLut.v[x->d[1] & 0x7F], s2 = kLut.v[x->d[2] & 0x7F],
                 s3 = kLut.v[x->d[3] & 0x7F];
@@ -140,6 +149,31 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
         for (int t = 0; t < NT; ++t) res[k][t] = hsum8(_mm256_add_ps(acc1[k][t], acc2[k][t]));
 }
 
+struct TokCacheKey {
+    uint64_t epoch = 0;
+    int nb = 0, nt = 0;
+    const void* ptr[kMaxT] = {};
+};
+inline TokCacheKey& tok_cache_key() {
+    static thread_local TokCacheKey ck;
+    return ck;
+}
+
+template <int NT>
+inline void prep_tokens_cached(const block_q8_0* const* y, int nb, TokBlk* tb) {
+    TokCacheKey& ck = tok_cache_key();
+    const uint64_t ep = g_nvfp4_batch_epoch.load(std::memory_order_relaxed);
+    if (ck.epoch == ep && ck.nb == nb && ck.nt == NT) {
+        bool same = true;
+        for (int t = 0; t < NT; ++t)
+            if (ck.ptr[t] != (const void*) y[t]) { same = false; break; }
+        if (same) return;
+    }
+    prep_tokens<NT>(y, nb, tb);
+    ck.epoch = ep; ck.nb = nb; ck.nt = NT;
+    for (int t = 0; t < NT; ++t) ck.ptr[t] = (const void*) y[t];
+}
+
 template <int NT>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, const SwiGlu& glu,
              const void* const* act, float* const* ff, int r0, int r1) {
@@ -147,9 +181,17 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int nb = n / QK_NVFP4;
     TokBlk* tb = tok_buf();
-    prep_tokens<NT>(y, nb, tb);
+    prep_tokens_cached<NT>(y, nb, tb);
     float res[2][kMaxT];
     for (int r = r0; r < r1; ++r) {
+        if (r + 2 < r1) {
+            const uint8_t* pg = blob + (size_t) (r + 2) * gu_row;
+            const uint8_t* pu = blob + up_off + (size_t) (r + 2) * gu_row;
+            for (size_t o = 0; o < gu_row; o += 128) {
+                _mm_prefetch((const char*) (pg + o), _MM_HINT_T0);
+                _mm_prefetch((const char*) (pu + o), _MM_HINT_T0);
+            }
+        }
         const block_nvfp4* w[2] = {(const block_nvfp4*) (blob + (size_t) r * gu_row),
                                    (const block_nvfp4*) (blob + up_off + (size_t) r * gu_row)};
         if constexpr (NT <= 2) {
@@ -171,11 +213,15 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int nb = n / QK_NVFP4;
     TokBlk* tb = tok_buf();
-    prep_tokens<NT>(y, nb, tb);
+    prep_tokens_cached<NT>(y, nb, tb);
     float res[2][kMaxT];
     int r = r0;
     if constexpr (NT <= 2) {
         for (; r + 2 <= r1; r += 2) {
+            if (r + 4 < r1) {
+                const uint8_t* pd = w0 + (size_t) (r + 4) * row_bytes;
+                for (size_t o = 0; o < row_bytes * 2; o += 128) _mm_prefetch((const char*) (pd + o), _MM_HINT_T0);
+            }
             const block_nvfp4* w[2] = {(const block_nvfp4*) (w0 + (size_t) r * row_bytes),
                                        (const block_nvfp4*) (w0 + (size_t) (r + 1) * row_bytes)};
             rows_dot<2, NT>(w, nb, tb, res);
@@ -186,6 +232,10 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
         }
     }
     for (; r < r1; ++r) {
+        if (r + 3 < r1) {
+            const uint8_t* pd = w0 + (size_t) (r + 3) * row_bytes;
+            for (size_t o = 0; o < row_bytes; o += 128) _mm_prefetch((const char*) (pd + o), _MM_HINT_T0);
+        }
         const block_nvfp4* w[1] = {(const block_nvfp4*) (w0 + (size_t) r * row_bytes)};
         rows_dot<1, NT>(w, nb, tb, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[0][t] * sd;
