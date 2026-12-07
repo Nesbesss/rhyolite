@@ -150,9 +150,13 @@ private:
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
-    uint8_t* w_ = nullptr;   // the section's bytes on the device
+    std::vector<void*> host_allocs_;   // mapped pinned host buffers (e.g. candidate_selector codebooks)
+    uint8_t* w_ = nullptr;   // the section's bytes on the device (null in compact load mode)
     Mat fc_, sel_h_;
     const uint16_t *pred_ = nullptr, *succ_ = nullptr;
+    const uint16_t *pred_host_ = nullptr, *succ_host_ = nullptr;
+    uint16_t *hot_pred_ = nullptr, *hot_succ_ = nullptr;
+    int32_t *hot_idx_ = nullptr;
     float *hidden_norm_ = nullptr, *norm_ = nullptr;
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
@@ -186,7 +190,9 @@ private:
     void* hq_ = nullptr;
     void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
     const int8_t* i8_codes_ = nullptr;
+    const uint8_t* i8_low_ = nullptr;
     const float* i8_scales_ = nullptr;
+    bool i8_planes_ = false;
     // the draft vocabulary: position p of the head's list is token map_[p]: the base list, the context rows (a ring), -1 padding
     bool ctx_send(const int32_t* anchors, int n, cudaStream_t s, std::string& err);
     FileRange vocab_;
@@ -205,6 +211,9 @@ private:
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
     bool batch_synced_ = true;
+    std::vector<cudaGraphExec_t> df_exec_;   // captured solo draft graph per session
+    std::vector<uint8_t> df_gstate_;         // 0=cold, 1=warmed, 2=captured, 3=disabled
+    void clear_draft_graphs();
 };
 
 }  // namespace basalt::core

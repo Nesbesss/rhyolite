@@ -54,6 +54,9 @@ __device__ __forceinline__ bool row_vis(const Range& r, int t, int64_t pos, int6
     return true;
 }
 __device__ __forceinline__ int64_t row_pos0(const Range& r) { return r.pos_dev ? (int64_t) *r.pos_dev : r.pos0; }
+__device__ __forceinline__ int64_t row_base(const Range& r) {
+    return (r.pos_dev && r.window > 0) ? max(r.min_pos, row_pos0(r) - r.window + 1) / CHUNK : (int64_t) r.base;
+}
 // A split cache (KvFar): true when cell c lives in the far buffers, `c` then its row there
 __device__ __forceinline__ bool kv_far(const KvFar& f, int64_t& c) {
     if (c < f.at) return false;
@@ -129,7 +132,7 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
     const int k = seg_of(row0, seg_n(segs), row), t = row - row0[k];
     const Range r = seg_range(segs, k);
     const float* p = part + ((int64_t) row * n_head + h) * gx * (HD + 2);
-    const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - r.base;   // the row's chunks from the first split's
+    const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - row_base(r);   // the row's chunks from the first split's
     const int used = (int) max((int64_t) 1, min((int64_t) gx, chunks));
     float m = kNeg;
     for (int b = 0; b < used; ++b) m = fmaxf(m, p[(int64_t) b * (HD + 2)]);
@@ -380,7 +383,8 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
         for (int i = 0; i < 16; ++i) tile_hi[j] = max(tile_hi[j], rhi[16 * j + i]);
         hi_max = max(hi_max, tile_hi[j]);
     }
-    const int64_t first_c0 = (int64_t) (r.base + blockIdx.x) * CHUNK;
+    const int64_t rbase = row_base(r);
+    const int64_t first_c0 = (rbase + blockIdx.x) * CHUNK;
     if (first_c0 >= hi_max) return;   // a split past every row's cells: the merge reads none of its rows
     const int64_t own = row_pos0(r);   // cells from the window's first position on are this window's (written just before)
     const int pre = (int) max((int64_t) 0, min((int64_t) CHUNK, own - first_c0));
@@ -400,14 +404,14 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
 #pragma unroll
     for (int n = 0; n < HD / 16; ++n) acc2[n][0] = acc2[n][1] = acc2[n][2] = acc2[n][3] = 0.0f;
     for (int chunk = blockIdx.x; chunk < n_chunks; chunk += gx) {
-        const int64_t c0 = (int64_t) (r.base + chunk) * CHUNK;
+        const int64_t c0 = (rbase + chunk) * CHUNK;
         if (c0 >= hi_max) break;   // past every row's cells
         if (staged) commit();
         else load_kv(c0, hi_max, chunk == (int) blockIdx.x ? pre : 0, CHUNK);   // the first chunk's earlier cells are in
         staged = false;
         __syncthreads();
         if (!q8.k8v5 && chunk + gx < n_chunks) {   // the chunk after this one, in flight while this one is computed
-            const int64_t c02 = (int64_t) (r.base + chunk + gx) * CHUNK;
+            const int64_t c02 = (rbase + chunk + gx) * CHUNK;
             if (c02 < hi_max) {
                 fetch(c02, hi_max);
                 staged = true;

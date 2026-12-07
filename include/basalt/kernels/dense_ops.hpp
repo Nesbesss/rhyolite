@@ -147,7 +147,9 @@ struct CandidateDraw {
 /// walk alone.
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
-                    void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr);
+                    void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr,
+                    const uint16_t* hot_pred = nullptr, const uint16_t* hot_succ = nullptr,
+                    const int32_t* hot_idx = nullptr);
 size_t candidate_path_pair_floats(int n, int top);
 /// candidate_path for `nslots` blocks in one launch: slot s takes lp_rows + s * lp_slot, h + s * h_slot, anchor + s *
 /// anchor_slot and writes ids / conf at s * out_slot; every slot's result is that of its own candidate_path call (the
