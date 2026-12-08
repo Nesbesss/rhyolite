@@ -30,6 +30,20 @@ All measurements below were recorded on the same desktop machine with **100% los
 
 ---
 
+## 1b. 512K Long-Context Scaling (`16K → 480K`, `--kv int8`, `--mmap-experts`, `--max-running 2`)
+
+Measured with 512K native elastic KV (`--max-context 524288 --prefill auto:32768 --vram-reserve-mib 1250`), 2-level partitioned QSA top-k (`parts = 17..33`, `MAXW = 4160`), tightened `sel_stride = cols`, and 2-user batched QSA key reuse:
+
+| Context | Before (`--prefill auto`, 1-CTA >262K) | After (`--prefill auto:32768`, 512K part top-k) | Gain |
+|---|---:|---:|---|
+| **128K** (`124,304` tok) | `8,148 t/s` pp | **`9,966 t/s` pp** / `194.5 t/s` tg (`14.1 s` wall) | **+22.3% prefill** |
+| **256K** (`250,532` tok) | `6,577 t/s` pp / `159.8 t/s` tg | **`9,115 t/s` pp** / **`169.6 t/s` tg** (`29.4 s` wall) | **+38.6% prefill**, **+6.1% decode** |
+| **420K** *(after idle 256K in other slot)* | `4,934 t/s` pp / `122.1 t/s` tg (`86.3 s`) | **`6,841 t/s` pp** / **`148.2 t/s` tg** (`62.5 s`) | **+38.7% prefill**, **+21.4% decode** |
+| **420K** *(single active conversation)* | `6,097 t/s` pp / `145.9 t/s` tg (`67.7 s`) | **`8,603 t/s` pp** / **`163.6 t/s` tg** (`50.0 s`) | **+41.1% prefill**, **+12.1% decode** |
+| **480K** (`471,646` tok) | *(1-CTA fallback >262K)* | **`8,140–8,352 t/s` pp** / **`141.9–147.9 t/s` tg** (`~57 s` read) | Full near-512K speed, `1,069 MiB` VRAM free |
+
+---
+
 ## 2. Exact Two-Stage Output Head (`i8_vhead`) & Draft `head_topk` Micro-Benchmarks
 
 Standalone full-vocabulary test (`tests/rhyolite/test_i8_vhead.cpp`, `V = 248,320`, `N = 2,048`):

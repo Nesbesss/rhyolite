@@ -6,13 +6,13 @@ Rhyolite is a tuned fork of [Basalt](https://github.com/jesdga95/basalt) focused
 
 - **No quality loss:** Every answer is verified by the exact model — no shortcuts that make the model dumber.
 - **No custom model weights needed:** Uses the standard `.basalt` files directly (works with the official [Qwen4-35B-A3B](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) pack as well as compatible abliterated packs).
-- **Light on RAM & desktop-friendly:** Uses only **~5 GB of system RAM**, supports up to **256K context**, and leaves **~1+ GB of GPU memory free** so your desktop stays smooth.
+- **Light on RAM & desktop-friendly:** Uses only **~5 GB of system RAM**, supports up to **512K context**, and leaves **~1+ GB of GPU memory free** so your desktop stays smooth.
 
 ---
 
 ## Speed Benchmarks (RTX 5060 Ti 16 GB)
 
-Tested on a mid-range desktop (**RTX 5060 Ti 16 GB**, **Ryzen 5 5600**, **32 GB RAM**, **1 TB NVMe SSD**) with full 256K context enabled. For context, **~250 tokens/sec is roughly 185 words per second** — faster than you can read.
+Tested on a mid-range desktop (**RTX 5060 Ti 16 GB**, **Ryzen 5 5600**, **32 GB RAM**, **1 TB NVMe SSD**) with full elastic KV context enabled (up to **512K**). For context, **~250 tokens/sec is roughly 185 words per second** — faster than you can read.
 
 | Everyday Task | Stock Basalt (`v0.7.0`) | **Rhyolite (Tuned)** | Speedup / Notes |
 |---|---:|---:|---|
@@ -21,6 +21,7 @@ Tested on a mid-range desktop (**RTX 5060 Ti 16 GB**, **Ryzen 5 5600**, **32 GB 
 | **Writing Code** | — | **278 tok/s** *(peaks at 283)* | ~200+ words/sec |
 | **Creative / General Writing** | — | **165–180 tok/s** | Smooth, natural prose |
 | **Huge Conversations (64K context)** | — | **211 tok/s** *(reads 64K in ~7 sec)* | Fast even on massive prompts |
+| **Ultra-Long Context (420K–480K)** | — | **148–164 tok/s** *(reads 412K in ~48 sec, up to 8.6K t/s)* | Full 512K partitioned top-k & 32K auto-chunk prefill |
 | **Fastest Burst** *(lists / repetitive text)* | — | **564–585 tok/s** | Peak hardware speed |
 
 - **100% exact accuracy:** Matches stock Basalt quality (**94.4% top-token match** vs. full-size unquantized BF16; **97.8%** on reasoning and **97.6%** on code).
@@ -37,7 +38,7 @@ Rhyolite speeds up the biggest bottlenecks of running a 35B model on a 16 GB car
 1. **Smarter GPU memory caching:** Qwen4-35B is too big to fit all at once in 16 GB VRAM. Rhyolite learns which parts of the model you use most and keeps them on your GPU (**95–97% hit rate**), swapping new parts in silently in the background with no stutters.
 2. **Faster final word selection:** Cuts the time spent scoring all 248,320 possible next words by **~25–28%** by quickly filtering out impossible words while still computing the exact score for every contender.
 3. **Faster multi-token drafting:** Predicts several words ahead at once using less GPU memory, freeing up room for ~195 extra model pieces directly on your graphics card.
-4. **Smooth long conversations:** When a chat grows to 64K+ tokens and needs more memory, Rhyolite quickly moves important model pieces inside GPU memory (~3 ms) instead of letting performance tank.
+4. **Smooth 512K long conversations:** When a chat grows to 64K–512K tokens and needs more memory, Rhyolite quickly moves important model pieces inside GPU memory (~3 ms), scales its partitioned QSA top-k selector across the full 512K window, and unlocks 32K-token prefill chunks even in lean `--mmap-experts` mode (**+39–41% faster long-context prompt reading**).
 5. **PC & SSD tuning kit included:** Optional Linux setup scripts keep your GPU running smoothly and stop budget NVMe SSDs from throttling to a crawl mid-chat.
 
 ---

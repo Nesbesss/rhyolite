@@ -11,7 +11,8 @@ PROFILE="${RHYOLITE_PROFILE:-$ROOT/profiles/learned.prof}"
 SEED_PROFILE="$ROOT/profiles/qwen4-35b-a3b-rtx5060ti.prof"
 HOST="${RHYOLITE_HOST:-127.0.0.1}"
 PORT="${RHYOLITE_PORT:-8080}"
-MAX_CTX="${RHYOLITE_MAX_CTX:-262144}"
+MAX_CTX="${RHYOLITE_MAX_CTX:-524288}"
+PREFILL="${RHYOLITE_PREFILL:-auto:32768}"
 VRAM_RESERVE="${RHYOLITE_VRAM_RESERVE_MIB:-1250}"
 RAM_MODE="${RHYOLITE_RAM_MODE:-mmap}"           # mmap (~5.0-5.4 GiB RSS) | max (--resident-budget-gib 9.5)
 PLE_IN_RAM="${RHYOLITE_PLE_IN_RAM:-0}"          # 1 = --ple-io ram (+11.2 GiB RAM, requires higher memlock limit)
@@ -43,6 +44,7 @@ Options:
   --host ADDR             Bind address (default: $HOST)
   --port PORT             HTTP port (default: $PORT)
   --max-context N         Max context window (default: $MAX_CTX)
+  --prefill MODE          Prefill chunk policy (default: $PREFILL; unlocks 32K chunks under --mmap-experts)
   --vram-reserve-mib N    Free VRAM reserve for desktop/display (default: $VRAM_RESERVE)
   --pool-workers N        CPU AVX2 miss-pool workers (default: auto = $POOL_WORKERS)
   --ram-mode mmap|max     mmap (~5 GiB RSS, default) or max (locks 9.5 GiB experts in RAM)
@@ -62,6 +64,7 @@ while [ $# -gt 0 ]; do
     --host) HOST="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --max-context) MAX_CTX="$2"; shift 2 ;;
+    --prefill) PREFILL="$2"; shift 2 ;;
     --vram-reserve-mib) VRAM_RESERVE="$2"; shift 2 ;;
     --pool-workers) POOL_WORKERS="$2"; shift 2 ;;
     --ram-mode) RAM_MODE="$2"; shift 2 ;;
@@ -152,6 +155,7 @@ fi
 exec "${NICE_PREFIX[@]}" "$BIN" serve "$MODEL" \
   "${NET_FLAGS[@]}" \
   --max-context "$MAX_CTX" \
+  --prefill "$PREFILL" \
   --kv int8 \
   --max-running 1 \
   --vision "$VISION" \
@@ -165,7 +169,7 @@ exec "${NICE_PREFIX[@]}" "$BIN" serve "$MODEL" \
   --short-read 256 \
   "${PLE_FLAGS[@]}" \
   --exp "$EXP_CSV" \
-  --conversation-cache-mib 1024 \
+  --conversation-cache-mib 2048 \
   --prompt-cache-root 1024 \
   --expert-profile-save "$PROFILE" \
   "${RAM_FLAGS[@]}" \
