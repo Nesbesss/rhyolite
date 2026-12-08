@@ -729,10 +729,22 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
     const int lane = threadIdx.x & 31;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
+        const float* last_p = nullptr;
+        float4 cached_k4 = make_float4(0.f, 0.f, 0.f, 0.f);
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
             if (b > n_bid) continue;
-            const float4 k4 = *reinterpret_cast<const float4*>((b == n_bid ? s_dead[qi] : s_pooled[qi] + b * s_ps[qi]) + lane * 4);
+            float4 k4;
+            if (b == n_bid) {
+                k4 = *reinterpret_cast<const float4*>(s_dead[qi] + lane * 4);
+            } else {
+                const float* p = s_pooled[qi];
+                if (p != last_p) {
+                    cached_k4 = *reinterpret_cast<const float4*>(p + b * s_ps[qi] + lane * 4);
+                    last_p = p;
+                }
+                k4 = cached_k4;
+            }
             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
             float score = 0.0f;
 #pragma unroll

@@ -26,7 +26,9 @@ constexpr int PART = 4096;         // blocks a partition
 constexpr int PITEMS = PART / PT;  // keys a thread in a partition
 constexpr int KMAX = 513;          // blocks kept: 512 complete ones and the one that gives the last cells
 constexpr int RB = 4;              // cells a block
-constexpr int MAXW = 2048;         // bitmap words for the ascending emit (65536 blocks)
+constexpr int MAXW = 4160;         // bitmap words for the ascending emit (133120 blocks, >512K cells)
+constexpr int MAX_PARTS = 33;      // partitions of 4096 blocks (135168 blocks, >512K cells)
+constexpr int REDUCE_GROUP = 16;   // max partitions reduced per group CTA when parts > 16
 
 using Scan = cub::BlockScan<int, PT>;
 
@@ -336,19 +338,61 @@ __global__ void __launch_bounds__(PT) partition_kernel(const float* __restrict__
     }
 }
 
+// one CTA per (query, group) when parts > REDUCE_GROUP: reduces up to REDUCE_GROUP partitions into one K-element candidate set
+template <int Items>
+__global__ void __launch_bounds__(PT) reduce_kernel(const int32_t* __restrict__ steps, int parts, int groups,
+                                                    const uint64_t* __restrict__ cand,
+                                                    uint64_t* __restrict__ out_cand) {
+    __shared__ Storage s;
+    const int64_t qi = blockIdx.x / groups;
+    const int g = blockIdx.x % groups;
+    const Query q = query_of(steps, qi);
+    if (q.n_kv <= q.width || q.n_bid <= PART) return;
+    const int qparts = (q.n_bid + PART - 1) / PART;
+    const int p0 = g * REDUCE_GROUP;
+    if (p0 >= qparts) return;
+    const int p1 = min(qparts, p0 + REDUCE_GROUP);
+    const int nparts = p1 - p0;
+    const int last_n = (p1 == qparts) ? min(q.K, q.n_bid - (qparts - 1) * PART) : q.K;
+    const int count = (nparts - 1) * q.K + last_n;
+    const uint64_t* src = cand + ((int64_t) qi * parts + p0) * KMAX;
+    uint64_t* dst = out_cand + ((int64_t) qi * groups + g) * KMAX;
+    const int tid = threadIdx.x;
+    uint64_t keys[Items];
+#pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        const int i = j * PT + tid;
+        const int p = i / q.K, r = i % q.K;
+        keys[j] = i < count ? src[p * KMAX + r] : 0ull;
+    }
+    select_topk(keys, count, q.K, s, [&](int r, uint64_t k) { dst[r] = k; });
+}
+
 // one CTA per query of more than one partition: the K best of the partitions' candidates
 template <int Items>
 __global__ void __launch_bounds__(PT) finish_kernel(const int32_t* __restrict__ steps, int64_t cap, int parts,
-                                                    const uint64_t* __restrict__ cand, int32_t* __restrict__ ids) {
+                                                    const uint64_t* __restrict__ cand, int32_t* __restrict__ ids,
+                                                    int reduced_groups) {
     __shared__ SmemSplit m;
     const int64_t qi = blockIdx.x;
     const Query q = query_of(steps, qi);
     if (q.n_kv <= q.width || q.n_bid <= PART) return;
     const int qparts = (q.n_bid + PART - 1) / PART;
-    // the last partition may hold fewer than K keys: the rest of its slots are stale
-    const int last_n = min(q.K, q.n_bid - (qparts - 1) * PART);
-    const int count = (qparts - 1) * q.K + last_n;
-    const uint64_t* src = cand + (int64_t) qi * parts * KMAX;
+    int count = 0;
+    const uint64_t* src = nullptr;
+    if (reduced_groups > 0) {
+        const int qgroups = (qparts + REDUCE_GROUP - 1) / REDUCE_GROUP;
+        const int last_p0 = (qgroups - 1) * REDUCE_GROUP;
+        const int last_cells = q.n_bid - last_p0 * PART;
+        const int last_n = min(q.K, last_cells);
+        count = (qgroups - 1) * q.K + last_n;
+        src = cand + (int64_t) qi * reduced_groups * KMAX;
+    } else {
+        // the last partition may hold fewer than K keys: the rest of its slots are stale
+        const int last_n = min(q.K, q.n_bid - (qparts - 1) * PART);
+        count = (qparts - 1) * q.K + last_n;
+        src = cand + (int64_t) qi * parts * KMAX;
+    }
     const int tid = threadIdx.x;
     uint64_t keys[Items];
 #pragma unroll
@@ -366,7 +410,8 @@ __global__ void __launch_bounds__(PT) finish_kernel(const int32_t* __restrict__ 
 
 uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks) {
     const int64_t parts = (max_blocks + PART - 1) / PART;
-    return parts > 1 ? (uint64_t) nq * (uint64_t) parts * KMAX * sizeof(uint64_t) : 0;
+    const int64_t groups = parts > REDUCE_GROUP ? (parts + REDUCE_GROUP - 1) / REDUCE_GROUP : 0;
+    return parts > 1 ? (uint64_t) nq * (uint64_t) (parts + groups) * KMAX * sizeof(uint64_t) : 0;
 }
 
 bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -375,11 +420,12 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
     if (nq <= 0) return true;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t parts = (reach + PART - 1) / PART;
-    if (s.idx_block != RB || s.idx_top_k != 2048 || cap < qsa_selection_width(kTopkMaxCells, s) || parts > 16 ||
+    if (s.idx_block != RB || s.idx_top_k != 2048 || cap < qsa_selection_width(kTopkMaxCells, s) || parts > MAX_PARTS ||
         reach > (int64_t) MAXW * 32 || nq * parts > 0x7fffffff)
         return false;
+    const int64_t groups = parts > REDUCE_GROUP ? (parts + REDUCE_GROUP - 1) / REDUCE_GROUP : 0;
     // the candidates of as many queries at a time as the scratch holds
-    const uint64_t per_q = parts > 1 ? (uint64_t) parts * KMAX * sizeof(uint64_t) : 0;
+    const uint64_t per_q = parts > 1 ? (uint64_t) (parts + groups) * KMAX * sizeof(uint64_t) : 0;
     const int64_t sub = per_q ? (int64_t) (scratch ? scratch_bytes / per_q : 0) : nq;
     if (sub < 1) return false;
     cudaStream_t st = (cudaStream_t) stream;
@@ -388,15 +434,23 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
         const int32_t* st0 = steps + q0 * kStepCount;
         const float* sc0 = scores + q0 * max_blocks;
         int32_t* ids0 = ids + q0 * cap;
+        uint64_t* cand = (uint64_t*) scratch;
         partition_kernel<<<(unsigned) (n * parts), PT, 0, st>>>(sc0, st0, max_blocks, cap, (int) parts,
-                                                                (uint64_t*) scratch, ids0);
+                                                                cand, ids0);
         if (parts > 1) {
-            if (parts <= 7)
-                finish_kernel<(7 * KMAX + PT - 1) / PT><<<(unsigned) n, PT, 0, st>>>(st0, cap, (int) parts,
-                                                                                   (const uint64_t*) scratch, ids0);
-            else
-                finish_kernel<(16 * KMAX + PT - 1) / PT><<<(unsigned) n, PT, 0, st>>>(st0, cap, (int) parts,
-                                                                                    (const uint64_t*) scratch, ids0);
+            if (groups > 0) {
+                uint64_t* red = cand + (size_t) n * (size_t) parts * KMAX;
+                reduce_kernel<(REDUCE_GROUP * KMAX + PT - 1) / PT><<<(unsigned) (n * groups), PT, 0, st>>>(
+                    st0, (int) parts, (int) groups, cand, red);
+                finish_kernel<(3 * KMAX + PT - 1) / PT><<<(unsigned) n, PT, 0, st>>>(
+                    st0, cap, (int) parts, red, ids0, (int) groups);
+            } else if (parts <= 7) {
+                finish_kernel<(7 * KMAX + PT - 1) / PT><<<(unsigned) n, PT, 0, st>>>(
+                    st0, cap, (int) parts, cand, ids0, 0);
+            } else {
+                finish_kernel<(16 * KMAX + PT - 1) / PT><<<(unsigned) n, PT, 0, st>>>(
+                    st0, cap, (int) parts, cand, ids0, 0);
+            }
         }
     }
     const cudaError_t e = cudaGetLastError();
