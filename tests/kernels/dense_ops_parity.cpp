@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -308,6 +309,57 @@ int main() {
         std::printf("candidate_path          picks differing from the CPU walk: %d of %d\n", differ, P);
         if (differ) ++fails;
         report("candidate_path conf", gc, wc, 1e-4);
+        // DFlash publishes the solo walk and each batch slice to mapped host memory.
+        // Compare with the device results, including the offset and both guard rows.
+        {
+            auto check = [](cudaError_t e) {
+                if (e == cudaSuccess) return;
+                std::fprintf(stderr, "candidate_path mapped: %s\n", cudaGetErrorString(e));
+                std::exit(1);
+            };
+            const int N = 5 * P;
+            int32_t *hi = nullptr, *di = nullptr;
+            float *hc = nullptr, *dc = nullptr;
+            check(cudaHostAlloc(&hi, N * sizeof(*hi), cudaHostAllocMapped));
+            check(cudaHostAlloc(&hc, N * sizeof(*hc), cudaHostAllocMapped));
+            check(cudaHostGetDevicePointer(&di, hi, 0));
+            check(cudaHostGetDevicePointer(&dc, hc, 0));
+            std::vector<int32_t> wi(N, -1);
+            std::vector<float> wf(N, -1.f);
+            for (int j = 1; j <= 3; ++j) {
+                std::copy(ids.begin(), ids.end(), wi.begin() + j * P);
+                std::copy(conf.begin(), conf.end(), wf.begin() + j * P);
+            }
+            auto publish = [&] {
+                basalt::kernels::candidate_path(dlp, basalt::kernels::kLogprobStride, K, dh, dp, ds, R, da, P,
+                                                di + P, dc + P, {}, S);
+                // Two slots share the input, with separate results following the solo row.
+                basalt::kernels::candidate_path_slots(dlp, basalt::kernels::kLogprobStride, K, dh, dp, ds, R, da, P,
+                                                      di + 2 * P, dc + 2 * P, 2, 0, 0, 0, P, S);
+            };
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            check(cudaStreamBeginCapture(S, cudaStreamCaptureModeThreadLocal));
+            publish();
+            check(cudaStreamEndCapture(S, &graph));
+            check(cudaGraphInstantiate(&exec, graph, 0));
+            int bad = 0;
+            for (int j = 0; j < 3; ++j) {
+                std::fill_n(hi, N, -1);
+                std::fill_n(hc, N, -1.f);
+                if (j == 0) publish();
+                else check(cudaGraphLaunch(exec, S));
+                check(cudaStreamSynchronize(S));
+                bad += std::memcmp(hi, wi.data(), N * sizeof(*hi)) != 0 ||
+                       std::memcmp(hc, wf.data(), N * sizeof(*hc)) != 0;
+            }
+            std::printf("candidate_path mapped   calls differing from device results: %d of 3\n", bad);
+            if (bad) ++fails;
+            check(cudaGraphExecDestroy(exec));
+            check(cudaGraphDestroy(graph));
+            check(cudaFreeHost(hi));
+            check(cudaFreeHost(hc));
+        }
         // the walk over precomputed pair scores against the walk alone: ids, conf and the draw's q bit for bit, argmax
         // and sampled, at both candidate counts, with missing candidates and a row of none
         {
