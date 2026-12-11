@@ -137,7 +137,15 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     // there are fewer) and a CTA may take several out tiles
     const bool full = MID_TUNED && G == R_CTA0 + R_HV;
     const bool split = G == R_CTA0 + R_HV || (MID_SPLIT == -4 && G >= 2 * R_HV);
-    const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, split ? MID_SPLIT : -1);
+    const bool pack = P_NIN == 2048 && R_HV == 32 && G == 36 && FQ == kNativeI8Row && FZ == kNativeI8Row;
+    PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, split ? MID_SPLIT : -1);
+    if (pack) {
+        // Four projection-only CTAs take 16 qkv + 8 z tiles each. The 32 recurrence CTAs
+        // take 14 + 7, so their state loads start while the other z tiles finish.
+        const int r = b - 4;
+        ps = b < 4 ? PSplit{b * 16, 1, 24, P_NTQ + b * 8, 16}
+                   : PSplit{64 + r * 14, 1, 21, P_NTQ + 32 + r * 7, 14};
+    }
     const int mine = ps.n;
     const int rec_n = G < R_HV ? G : R_HV, rec0 = G - rec_n;
     const bool rec_role = b >= rec0;
@@ -150,7 +158,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     // the weights do not depend on the first read: the CTA's first pair tiles and the rec head's state and conv history
     // are requested before the grid dependency wait
     if (tid == 0) { pfence(); for (int k = 0; k < P.geo.ns && k < mine; ++k) m_fill(p, P, ps, k, sm); }
-    if (rec_role && tid == 96) {
+    if (!pack && rec_role && tid == 96) {
         const int head = b - rec0, qh = head % R_HK, qk = S * R_HK;
         const float* st0 = p.rec.state;
         const float* hist = st0 + (size_t) S * R_HV * S;
@@ -199,6 +207,12 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         if (ltid == 0 && no_qkv) { STP(true, ST_PAIR_REL + gi); redrel(&c[C_PAIR]); }
         for (int k = gi; k < mine; k += 2) {
             const int ns = P.geo.ns, slot = k % ns;
+            // Use this group's next projection tile while the current tile is in flight.
+            if (pack && ltid == 32 && k + 2 < mine) {
+                const uint8_t* src; int bytes, type, rows, row; float* dst;
+                m_tile(p, P, ps.tile(k + 2), src, bytes, type, dst, rows, row);
+                pf_l2(src, bytes);
+            }
             const uint8_t* s; int by, ty, no, row0; float* y;
             m_tile(p, P, ps.tile(k), s, by, ty, y, no, row0);
             mwait(&P.slot[slot], ((PH >> (PB_SLOT + slot)) ^ (unsigned) (k / ns)) & 1u);   // slot uses before tile k: k / ns

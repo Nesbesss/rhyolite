@@ -25,6 +25,7 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/wait_abort.hpp"
+#include "i8row_check.hpp"
 
 #include <cuda_runtime.h>
 
@@ -281,7 +282,7 @@ static int a3b_bench() {
 // smaller ones: 2 x the value heads and up take the qkv-first split (the rec CTAs stream no z tiles), fewer deal the tiles
 // round-robin, and fewer than the value heads put several heads on a CTA.  Each grid runs twice in a row (both counter
 // sets); the stamping build runs on the device's grid and the smallest, with its points checked to stay in their CTA's
-// record.  Random inputs; Q6_K and Q8_0 projections.
+// record. Random inputs and Q6_K, Q8_0 and int8-row projections.
 static int a3b_parity() {
     namespace Q = basalt::models::qwen4exp;
     Q::active_shape_index_ref() = Q::kA3bShape;
@@ -306,11 +307,18 @@ static int a3b_parity() {
     }
     struct L3 { int ty; uint8_t *wq, *wz, *wo; K::DecRecArgs rec; };
     std::vector<L3> ls;
-    for (const int ty : {14, 8}) {
+    std::vector<uint8_t> wi, wz_i;
+    for (const int ty : {14, 8, K::kNativeI8Row}) {
         L3 l{};
         l.ty = ty;
-        l.wq = upload(rand_type_host(ty, (size_t) NQ * NB, rng)); l.wz = upload(rand_type_host(ty, (size_t) NZ * NB, rng));
-        l.wo = upload(rand_type_host(ty, (size_t) NO * (ZV / 256), rng));
+        if (ty == K::kNativeI8Row) {
+            wi = i8row_check::matrix(N, NQ, rng);
+            wz_i = i8row_check::matrix(N, NZ, rng);
+            l.wq = upload(wi); l.wz = upload(wz_i); l.wo = upload(i8row_check::matrix(ZV, NO, rng));
+        } else {
+            l.wq = upload(rand_type_host(ty, (size_t) NQ * NB, rng)); l.wz = upload(rand_type_host(ty, (size_t) NZ * NB, rng));
+            l.wo = upload(rand_type_host(ty, (size_t) NO * (ZV / 256), rng));
+        }
         K::DecRecArgs& a = l.rec;
         a.state = upload(randn((size_t) S * HV * S + (size_t) C * 3, 0.1f, rng));
         a.conv_w = upload(randn((size_t) C * 4, 0.5f, rng));
@@ -353,7 +361,8 @@ static int a3b_parity() {
             return a;
         };
         const bool out = margs(1, 0).out;
-        for (const int grid : {0, 2 * HV, 2 * HV - 1, 40, 24, 16}) {
+        for (const int grid : {0, 2 * HV, 2 * HV - 1, 40, 36, 24, 16}) {
+            if (grid == 36 && (sms == 36 || l.ty != K::kNativeI8Row)) continue;
             if (grid > sms || !K::mid_chain_supported(margs(1, grid))) { std::printf("  type %d grid %d: not supported\n", l.ty, grid); continue; }
             for (int T = 1; T <= TM; ++T) {
                 clear();
@@ -386,6 +395,15 @@ static int a3b_parity() {
                     }
                     CK(cudaStreamSynchronize(s));
                     check(ord ? "second launch" : "first launch");
+                }
+                if (l.ty == K::kNativeI8Row && grid == 0 && T == TM) {
+                    std::vector<uint8_t> rows((size_t) T * (N / 32) * 36);
+                    std::vector<float> q(T * NQ), zval(T * NZ);
+                    CK(cudaMemcpy(rows.data(), xq, rows.size(), cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(q.data(), qkv, q.size() * 4, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(zval.data(), z, zval.size() * 4, cudaMemcpyDeviceToHost));
+                    bad += !i8row_check::compare("qkv", wi.data(), rows.data(), q.data(), N, NQ, T);
+                    bad += !i8row_check::compare("z", wz_i.data(), rows.data(), zval.data(), N, NZ, T);
                 }
                 // the stamping build: the same bits, and every CTA's points inside its own record
                 K::MidChainArgs as = margs(T, grid);
