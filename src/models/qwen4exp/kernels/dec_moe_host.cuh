@@ -11,7 +11,14 @@ void dec_moe_route(const DmRouteArgs& a, void* stream) {
         std::exit(1);
     }
     const dim3 grid((unsigned) dec_moe_route_blocks(a.n_tok, a.n_embd));
-    dm_route_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+    const bool split8 = a.n_embd == 2048 && a.n_expert == 256 && a.k == 8 && a.n_tok >= 1 && a.n_tok <= 8 &&
+                        a.res1 == nullptr && a.n_x == 0 && a.sh_gw == nullptr;
+    if (split8 && a.mode == 1)
+        dm_route8_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+    else if (split8 && a.mode == 2)
+        dm_publish8_kernel<<<std::min(32u, grid.x - 1u), kDmThreads, 0, (cudaStream_t) stream>>>(a);
+    else
+        dm_route_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
     check("dec_moe_route");
 }
 

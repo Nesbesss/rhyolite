@@ -248,6 +248,110 @@ double time_us(cudaStream_t s, int iters, const std::function<void()>& f) {
     return best;
 }
 
+// A peer row of misses forces the general planner. Compare both plans with an independent grouping by
+// first appearance, including duplicate routes, invalid ids and non-contiguous expert slots.
+void single_plan(int layer, K::DmRouteArgs a, int32_t* ids, int n_slots, const void* ref_q, bool bench, cudaStream_t s) {
+    std::mt19937 rng(530);
+    auto* slots = dmal<int32_t>(256);
+    auto* misses = dmal<int32_t>(256);
+    ck(cudaMemsetAsync(misses, -1, 256 * 4, s), "no peer");
+    std::vector<unsigned long long> offsets(n_slots);
+    for (int j = 0; j < n_slots; ++j) offsets[j] = (n_slots - 1 - j) * a.blob;
+    auto* off = dmal<unsigned long long>(n_slots);
+    ck(cudaMemcpy(off, offsets.data(), n_slots * 8, cudaMemcpyHostToDevice), "offsets");
+    a.mode = 1;
+    a.ids = ids;
+    a.res0 = slots;
+    ck(cudaMemsetAsync(a.ctr, 0, sizeof(*a.ctr), s), "counter");
+    size_t bad = 0, checks = 0;
+    for (int t = 1; t <= 8; ++t) {
+        a.n_tok = t;
+        const int n = t * a.k, bytes = t * a.n_embd / 32 * 36;
+        const auto q = down((const uint8_t*) ref_q, bytes);
+        const auto x = down(a.x, t * a.n_embd);
+        for (int r = 0; r < 12; ++r) {
+            std::vector<int32_t> route(n), res(256);
+            for (int& v : res) v = r == 0 || (r >= 4 && rng() % 3 == 0) ? -1 : (int) (rng() % n_slots);
+            for (int i = 0; i < n; ++i) {
+                route[i] = r == 1 ? i : r == 2 ? i % 8 : r == 3 ? 255 : (int) (rng() % (r < 8 ? 12 : 256));
+                if (r >= 4 && rng() % 8 == 0) route[i] = (rng() & 1) ? -1 : 256;
+            }
+            a.slot_off = (r & 1) ? off : nullptr;
+            ck(cudaMemcpy(ids, route.data(), n * 4, cudaMemcpyHostToDevice), "route ids");
+            ck(cudaMemcpy(slots, res.data(), 256 * 4, cudaMemcpyHostToDevice), "route slots");
+            K::DmPlan expected;
+            std::memset(&expected, 0xee, sizeof expected);
+            std::vector<int> order, entries[256];
+            for (int i = 0; i < n; ++i) {
+                const int e = route[i];
+                expected.kind[i] = -1;
+                if (e < 0 || e >= 256 || res[e] < 0) continue;
+                if (!entries[e].empty() && entries[e].back() / 8 == i / 8) continue;
+                if (entries[e].empty()) order.push_back(e);
+                entries[e].push_back(i);
+                expected.kind[i] = 0;
+            }
+            int ng = 0, ne = 0;
+            for (int e : order) {
+                expected.start[ng] = ne;
+                const size_t addr = a.slot_off ? offsets[res[e]] : res[e] * a.blob;
+                expected.ptr[ng++] = (unsigned long long) (a.cache_base + addr);
+                for (int i : entries[e]) { expected.dst[ne] = i; expected.tok[ne++] = i / 8; }
+            }
+            expected.start[ng] = ne;
+            expected.counts[0] = ng; expected.counts[1] = ne; expected.counts[2] = 0; expected.counts[3] = n - ne;
+            for (int peer : {1, 0}) {
+                a.res1 = peer ? misses : nullptr;
+                ck(cudaMemsetAsync(a.plan, 0xee, sizeof expected, s), "clear plan");
+                ck(cudaMemsetAsync(a.xq, 0xff, bytes, s), "clear rows");
+                K::dec_moe_route(a, s);
+                ck(cudaStreamSynchronize(s), "plan sync");
+                K::DmPlan got;
+                ck(cudaMemcpy(&got, a.plan, sizeof got, cudaMemcpyDeviceToHost), "plan");
+                bad += std::memcmp(&got, &expected, sizeof got) != 0;
+                bad += down((const uint8_t*) a.xq, bytes) != q;
+                checks += 2;
+                if (bench && r == 10) {
+                    const double us = time_us(s, 500, [&] { K::dec_moe_route(a, s); });
+                    std::printf("  plan T=%d %-7s %.3f us, %.1f GB/s (input + q8_1)\n", t,
+                                peer ? "general" : "single", us, (bytes + 4 * t * a.n_embd) / (1000 * us));
+                }
+                K::DmRouteArgs pub = a;
+                pub.mode = 2;
+                pub.rows = (r & 1) != 0;
+                pub.kinds = (r & 2) != 0;
+                pub.ring = 1 + t * 24 + r * 2 + peer;
+                *pub.ring_m = {};
+                *pub.host_seq_m = *pub.peer_seq_m = 0;
+                std::memset(pub.x_m, 0, x.size() * sizeof(float));
+                std::memset(pub.xq_m, 0, bytes);
+                if (pub.kinds) ck(cudaMemsetAsync(pub.plan, 0xee, sizeof expected, s), "clear kinds");
+                K::dec_moe_route(pub, s);
+                ck(cudaStreamSynchronize(s), "publication");
+                const auto& ring = *pub.ring_m;
+                bad += ring.n_tok != t || ring.layer != layer || ring.n_cpu != n - ne || ring.n_peer || ring.n_vram != ne;
+                bad += std::memcmp(ring.ids, route.data(), n * 4) || std::memcmp(ring.kind, expected.kind, n * 4);
+                bad += *pub.host_seq_m != pub.ring || *pub.peer_seq_m != (pub.ring | (unsigned) t << 16 | (unsigned) pub.rows << 29);
+                bad += (ne < n && std::memcmp(pub.x_m, x.data(), x.size() * sizeof(float))) ||
+                       (pub.rows && std::memcmp(pub.xq_m, q.data(), bytes));
+                if (pub.kinds) {
+                    ck(cudaMemcpy(&got, pub.plan, sizeof got, cudaMemcpyDeviceToHost), "published tiers");
+                    bad += got.counts[2] || got.counts[3] != n - ne || std::memcmp(got.kind, expected.kind, n * 4);
+                    ++checks;
+                }
+                checks += 4;
+                if (bench && r == 11) {
+                    const double us = time_us(s, 500, [&] { K::dec_moe_route(pub, s); });
+                    std::printf("  publish T=%d %-7s %.3f us, %.1f GB/s (mapped rows)\n", t,
+                                peer ? "general" : "single", us, (bytes + (ne < n ? 4 * t * a.n_embd : 0)) / (1000 * us));
+                }
+            }
+        }
+    }
+    report("single and general plans vs CPU, q8_1 vs quantize", layer, bad, checks);
+    cudaFree(off); cudaFree(misses); cudaFree(slots);
+}
+
 // --stress N: N peer windows (48 rings each) of random routings - T 1..8, rings with no, few, many or only peer
 // entries, back to back, rung by CUDA0's route kernel or by the host, some abandoned midway - each under a watchdog:
 // a window that does not finish within 5 s is a hang (the words and the kernel's abort record are printed).  Every
@@ -784,6 +888,14 @@ int main(int argc, char** argv) {
         float* h_peer = hmap<float>((size_t) K::kDmCap * H);
         float* h_ymiss = hmap<float>((size_t) K::kDmCap * H);
         const size_t xq_stride = (size_t) MT * H / 32 * 36;
+        if (a3b) {
+            K::DmRouteArgs a;
+            a.k = (int) KK; a.n_embd = (int) H; a.n_expert = (int) NE; a.cache_base = dv[0].blob;
+            a.blob = (long long) L.bytes; a.x = dv[0].x; a.xq = d_xq2; a.plan = d_plan;
+            a.ctr = d_ctr; a.ring_m = h_rings; a.layer = l; a.xq_pub = d_xq2;
+            a.x_m = h_x; a.xq_m = h_xq; a.host_seq_m = h_words; a.peer_seq_m = h_words + 16;
+            single_plan(l, a, d_ids, NX, dv[0].xq, bench, s0);
+        }
         const std::vector<int> Ts = a3b ? std::vector<int>{1, 3, 8, 9, 12, 16} : std::vector<int>{1, 3, 8};
         for (int T : Ts) {
             const int n = T * (int) KK;
