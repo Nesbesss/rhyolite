@@ -127,15 +127,27 @@ void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float
 /// dyn_conv2's rows as bf16 rows [T][H] in `out` (bitwise dyn_conv2 then wgemm::pack).
 void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
                     int group, void* stream, const WindowSegs* segs = nullptr);
+/// Dynamic per-draft sampling parameters read from device memory inside a captured CUDA graph.
+struct CandidateDrawDyn {
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    int32_t top_k = 0;         // <= 0: keep all `top` candidates
+    uint64_t seed = 0;
+    int64_t pos0 = 0;
+};
 /// How candidate_path picks: temperature <= 0 the best score; above 0 a draw from softmax(score / temperature) on
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
 /// distribution the pick came from (one-hot at the best for an argmax pick), what speculative sampling keeps drafts by.
+/// When `dyn` is non-null, temperature/top_p/min_p/top_k/seed/pos0 are read from device memory so captured CUDA graphs
+/// can change sampling settings without recapture.
 struct CandidateDraw {
     float temperature = 0.0f;
     uint64_t seed = 0;
     int64_t pos0 = 0;
     int32_t* q_ids = nullptr;
     float* q_p = nullptr;
+    const CandidateDrawDyn* dyn = nullptr;
 };
 /// A block drafter's candidate path (DFlash 2's selector): for positions 0 .. n-1 in turn, among the row's candidates
 /// (rows of row_logprobs output, `top` each: ids and log probabilities) scored

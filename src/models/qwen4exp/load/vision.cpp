@@ -40,7 +40,7 @@ int vision(Context& context) {
     float* ple_scratch = nullptr;
     if (has_ple) {
         basalt::kernels::PleIoOptions pio;
-        pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
+        pio.mode = (o.ple_io == "ram" || o.ple_io == "mmap") ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
         pio.consts = ple_consts;
         const auto tpl = Clock::now();
@@ -78,6 +78,9 @@ int vision(Context& context) {
         if (pio.lock)
             basalt::log::info("basalt generate", "PLE table %s (--ple-io ram) in %.1f s",
                          ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
+                         std::chrono::duration<double>(Clock::now() - tpl).count());
+        else if (pio.mode == basalt::kernels::PleIo::Mmap)
+            basalt::log::info("basalt generate", "PLE table file-mapped (--ple-io mmap, reclaimable OS page cache, 0 locked RAM) in %.1f s",
                          std::chrono::duration<double>(Clock::now() - tpl).count());
         if (pio.keepalive_ms > 0)
             basalt::log::info("basalt generate", "the SSD is kept awake while rows are read: one page of the table after "

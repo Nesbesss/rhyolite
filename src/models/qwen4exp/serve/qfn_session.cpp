@@ -291,7 +291,9 @@ int QfnSession::own_window(const float* chance, int n) const {
     const int cap = e_.df_on ? e_.S : e_.S_mtp;
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
-    const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
+    static const bool drawn_table = basalt::core::exp_flag("dflash_drawn_cum", 1) != 0;
+    const bool use_drawn = solo_now() && e_.df_on && drawn_table && e_.solo_sample_.temperature > 0.0f;
+    const basalt::core::DraftCumAdapt& cum = use_drawn ? e_.solo_cum_drawn_ : solo_now() ? e_.solo_cum_ : cum_;
     while (T < cap && T - 1 < n && cum.keep(chance, T - 1)) ++T;
     return T;
 }
@@ -406,6 +408,7 @@ Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
 void QfnSession::end_prompt() {
     if (!reading_) return;
     reading_ = false;
+    e_.ba_done_early_ = false;
     std::string err;
     if (!e_.read_finish(b_, err)) basalt::log::warn("basalt serve", "the prompt path's buffers: %s", err.c_str());
     // the prompt's pictures are read: the slot's text cells rotate by the shifted identity rows, and its range of the

@@ -322,7 +322,7 @@ void QfnEngine::rank_swaps(std::vector<Swap>& swaps, bool across) {
         auto key = [](const Ent& x) { return std::make_tuple(x.rank, x.layer, x.e); };
         const size_t nc_all = std::min(cand.size(), vict.size());
         static const int sb_lim = std::max(1, (int) basalt::core::exp_flag("sat_boost", (double) kSatBoost));
-        const size_t want = (!has_peer && o.adapt_swaps > 0)
+        const size_t want = !has_peer && o.adapt_swaps > 0
                             ? (size_t) o.adapt_swaps * (size_t) std::max(sb_lim, kSatRatio)
                             : nc_all;
         const size_t nc = std::min(nc_all, want);

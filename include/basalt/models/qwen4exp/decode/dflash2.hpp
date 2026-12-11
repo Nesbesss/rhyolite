@@ -26,6 +26,7 @@
 #include "basalt/kernels/q8_mma.hpp"
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -106,10 +107,27 @@ public:
     /// same as `commit` slot by slot), then each slot's rows into its rings.
     bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
                        std::string& err);
+    /// Optional sampling parameters for exact speculative rejection sampling (drawn drafts).
+    /// When temperature > 0, the block drafter samples drafts from its proposal q and saves (q_ids, q_p) on device.
+    struct DraftSample {
+        float temperature = 0.0f;
+        float top_p = 1.0f;
+        float min_p = 0.0f;
+        int32_t top_k = 0;
+        uint64_t seed = 0;
+    };
     /// A block from `anchor` at `pos` for session `sess`: its drafts land in pinned memory, read by `take` once `s` has run.
-    bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
-    /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
+    bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err, const DraftSample* sample = nullptr);
+    /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs only the draft event.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
+    void sync_take(cudaStream_t s);
+    /// Device proposal distribution written by the last sampled solo `draft(sess, ...)`, for exact rejection sampling.
+    const int32_t* q_ids(int sess) const;
+    const float* q_p(int sess) const;
+    int q_n() const { return c_.top_k; }
+    /// True iff session `sess` holds a valid sampled proposal whose drafted tokens match `drafts[0..n)`.
+    bool q_matches(int sess, const int32_t* drafts, int n) const;
+    void clear_q(int sess);
     /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
     /// from anchor[i] at pos[i] takes rows [i * block, +block) of its pass's projections, its own rings in the attention.
     /// Every pass's drafts land in their own part of pinned memory, read by `take_batch` once `s` has run: the host
@@ -178,6 +196,7 @@ private:
     cudaStream_t own_ = nullptr;   // lane 1's stream
     cudaStream_t early_ = nullptr;   // commit_after's
     cudaEvent_t early_done_ = nullptr;
+    cudaEvent_t take_ev_ = nullptr;   // recorded right after solo draft D2H so take() does not wait on later copies on `s`
     void* act_ = nullptr;
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
@@ -208,6 +227,15 @@ private:
     float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
     float* h_conf_ = nullptr;
+    int32_t* q_ids_ = nullptr;                        // device [sessions][block - 1][top_k]
+    float* q_p_ = nullptr;                            // device [sessions][block - 1][top_k]
+    kernels::CandidateDrawDyn* d_draw_ = nullptr;     // device [sessions]
+    kernels::CandidateDrawDyn* h_draw_ = nullptr;     // pinned [sessions]
+    std::vector<uint8_t> drawn_valid_;                // per session: last solo draft was sampled and q_ids_/q_p_ match
+    std::vector<int> drawn_n_;                        // per session: valid count of drawn drafts
+    std::vector<int32_t> drawn_ids_host_;             // [sessions][block - 1]
+    int last_draft_sess_ = -1;
+    bool last_draft_sampled_ = false;
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
     bool batch_synced_ = true;

@@ -139,6 +139,11 @@ bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias,
         if (hist_d_ != nullptr) { hist = hist_d_ + (size_t) t * (size_t) hist_len_; hist_n = (int) hist_len_; }
     }
     sp.logit_bias = row_bias_device_;
+    sp.drafts = nullptr;
+    sp.q_ids = nullptr;
+    sp.q_p = nullptr;
+    sp.q_n = 0;
+    sp.n_drawn = 0;
     basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hist_n, sp,
                   m_out_, cs_);
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "resample_row: the sampling failed"; return false; }

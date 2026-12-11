@@ -259,15 +259,32 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     const bool early_sample = le_ >= g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr || biased);
     // the draft probe: row t asks for the probability of the window's token t + 1
     const bool probe = draft_probe_ && head_sampling_ && sampled && T > 1 && le_ >= g.n_layers;
+    // exact speculative rejection sampling: row t < n_drawn keeps tokens[t + 1] with min(1, p / q) else draws max(p - q, 0)
+    const bool drawn = head_sampling_ && sampled && T > 1 && le_ >= g.n_layers &&
+                       sampling_.n_drawn > 0 && sampling_.q_ids != nullptr && sampling_.q_p != nullptr &&
+                       sampling_.q_n > 0 &&
+                       sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
     // the sampled rows' kept lists; the wide path keeps none
     top_valid_ = head_sampling_ && sampled && le_ >= g.n_layers &&
                  sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
-    if (probe)
+    if (probe || drawn) {
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     if (early_sample) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
+        if (drawn) {
+            sp.drafts = m_q_;
+            sp.n_drawn = std::min(sp.n_drawn, T - 1);
+        } else {
+            sp.drafts = nullptr;
+            sp.q_ids = nullptr;
+            sp.q_p = nullptr;
+            sp.q_n = 0;
+            sp.n_drawn = 0;
+        }
         if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err)) {
             release_gpu_waits(5000);
             (void) peer_released();
@@ -553,6 +570,18 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
+        const bool drawn = sampled && T > 1 && sp.n_drawn > 0 && sp.q_ids != nullptr && sp.q_p != nullptr && sp.q_n > 0 &&
+                           sampler_list_len(sp.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
+        if (drawn) {
+            sp.drafts = m_q_;
+            sp.n_drawn = std::min(sp.n_drawn, T - 1);
+        } else {
+            sp.drafts = nullptr;
+            sp.q_ids = nullptr;
+            sp.q_p = nullptr;
+            sp.q_n = 0;
+            sp.n_drawn = 0;
+        }
         if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err))
             return false;
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,

@@ -66,6 +66,12 @@ void QfnEngine::warm_solo_graphs() {
 
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
 void QfnEngine::solo_leave(std::string& e) {
+    if (solo_df_pending_) {
+        dflash2.sync_take(ver.stream());
+        solo_df_pending_ = false;
+        solo_df_ple_pf_ = false;
+    }
+    ba_done_early_ = false;
     if (solo_bound_ == nullptr) {   // without slot sessions the windows ran on the main session: their commit lands now
         if (solo()) (void) ver.wait_commit(e);
         return;
@@ -86,6 +92,11 @@ void QfnEngine::solo_leave(std::string& e) {
 Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     constexpr int MR = basalt::kernels::kVerifySegMaxT;
     std::string e;
+    if (solo_df_pending_) {
+        dflash2.sync_take(ver.stream());
+        solo_df_pending_ = false;
+        solo_df_ple_pf_ = false;
+    }
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
@@ -99,6 +110,35 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     basalt::kernels::SamplerParams sp;
     sp.greedy = true;
     if (r.sampling != nullptr) sp = *r.sampling;
+    const bool sampled = !sp.greedy && sp.temperature > 0.0f;
+    const bool narrow = basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) <= basalt::kernels::kSamplerNarrowMax;
+    static const bool dflash_draw_on = basalt::core::exp_flag("dflash_draw", 1) != 0;
+    const bool can_draw_drafts = df_on && sampled && narrow && sp.draw_drafts && dflash_draw_on;
+    solo_sample_ = {};
+    if (can_draw_drafts) {
+        static const float t_scale = (float) basalt::core::exp_flag("dflash_temp_scale", 0.50);
+        static const bool match_filt = basalt::core::exp_flag("dflash_match_filter", 1) != 0;
+        solo_sample_.temperature = sp.temperature * (t_scale > 0.0f ? t_scale : 1.0f);
+        solo_sample_.top_p = match_filt ? sp.top_p : 1.0f;
+        solo_sample_.min_p = match_filt ? sp.min_p : 0.0f;
+        solo_sample_.top_k = match_filt ? sp.top_k : 0;
+        solo_sample_.seed = sp.seed;
+    }
+    const int sess_q = solo_b_ >= 0 ? solo_b_ : 0;
+    const bool qm_ok = can_draw_drafts && r.drawn_drafts && r.n_tokens > 1 &&
+                       dflash2.q_matches(sess_q, r.tokens + 1, r.n_tokens - 1);
+    if (qm_ok) {
+        sp.q_ids = dflash2.q_ids(sess_q);
+        sp.q_p = dflash2.q_p(sess_q);
+        sp.q_n = dflash2.q_n();
+        sp.n_drawn = r.n_tokens - 1;
+    } else {
+        sp.drafts = nullptr;
+        sp.q_ids = nullptr;
+        sp.q_p = nullptr;
+        sp.q_n = 0;
+        sp.n_drawn = 0;
+    }
     ver.set_sampling(sp);
     // a list longer than the top_k kernels keep is sampled through sorted rows: their buffers before the window
     if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
@@ -198,7 +238,13 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
 Result QfnEngine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
-    if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
+    if (solo_T_ > 1 && solo_own_) {
+        static const bool drawn_table = basalt::core::exp_flag("dflash_drawn_cum", 1) != 0;
+        if (df_on && drawn_table && solo_sample_.temperature > 0.0f)
+            solo_cum_drawn_.observe(solo_conf_, solo_T_ - 1, keep - 1);
+        else
+            solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
+    }
     if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
         float lp[basalt::kernels::kLogprobStride];
@@ -269,59 +315,88 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     return {};
 }
 
-// the block drafter: the window's kept rows join its context, then one block from the anchor
+// the block drafter: launch one block from the anchor asynchronously on GPU, then overlap commit flush,
+// token emit, anchor PLE prefetch, and adaptive expert tier work with DFlash2's ~1.0 ms GPU execution;
+// solo_draft_end() syncs only the draft completion event and prefetches the kept drafts' PLE rows.
 Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     std::string e, ce;
+    solo_df_pending_ = false;
+    solo_df_ple_pf_ = false;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
     const cudaStream_t s = ver.stream();
     const Clock::time_point df0 = basalt::core::diagnostics().profile ? Clock::now() : Clock::time_point{};
-    if (!dflash2.draft(sess, anchor, pos, s, e))
+    solo_df_t0_ = df0;
+    if (!dflash2.draft(sess, anchor, pos, s, e, solo_sample_.temperature > 0.0f ? &solo_sample_ : nullptr))
         return {Status::Error, e};
     if (basalt::core::diagnostics().profile)
         g_df_launch_ms += std::chrono::duration<double, std::milli>(Clock::now() - df0).count();
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
-    // Overlap the next window's PLE n-gram SSD reads with the ~1.3 ms DFlash 2 block draft pass on GPU.
+    // Overlap the next window's PLE n-gram SSD reads with the ~1.0 ms DFlash 2 block draft pass on GPU.
     static const bool ple_pf = basalt::core::exp_flag("dflash_ple_pf", 1) != 0;
     basalt::core::SessionState* const pss = solo_bound_ != nullptr ? solo_bound_ : &ss;
     const bool do_ple_pf = ple_pf && pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr && anchor >= 0;
-    int32_t ple_prev[2] = {0, 0};
-    uint32_t anchor_rows[basalt::kernels::PLE_N_HEADS];
     if (do_ple_pf) {
         (void) cudaStreamQuery(s);
-        ple_prev[0] = pss->ple_prev[0];
-        ple_prev[1] = pss->ple_prev[1];
-        basalt::kernels::ngram_rows(&anchor, ple_prev, 1, pss->ple.consts, anchor_rows);
-        ple_prev[0] = ple_prev[1];
-        ple_prev[1] = anchor;
-        pss->ple.table->prefetch_rows(anchor_rows);
+        solo_df_ple_prev_[0] = pss->ple_prev[0];
+        solo_df_ple_prev_[1] = pss->ple_prev[1];
+        basalt::kernels::ngram_rows(&anchor, solo_df_ple_prev_, 1, pss->ple.consts, solo_df_anchor_rows_);
+        solo_df_ple_prev_[0] = solo_df_ple_prev_[1];
+        solo_df_ple_prev_[1] = anchor;
+        pss->ple.table->prefetch_rows(solo_df_anchor_rows_);
+        solo_df_ple_pf_ = true;
+    } else {
+        (void) cudaStreamQuery(s);
     }
-    solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
-    if (basalt::core::diagnostics().profile)
-        g_df_total_ms += std::chrono::duration<double, std::milli>(Clock::now() - df0).count();
-    if (do_ple_pf && solo_n_ > 0) {
-        const float th = solo_cum_.th();
-        const int max_d = std::min({solo_n_, std::max(0, S - 1), (int) basalt::kernels::kVerifyMaxT - 1});
-        int nd = 0;
-        while (nd < max_d && basalt::core::draft_keep(basalt::core::DraftCumTable::Dflash2, solo_conf_, nd, th)) ++nd;
-        if (nd > 0) {
-            uint32_t drows[basalt::kernels::kVerifyMaxT * basalt::kernels::PLE_N_HEADS];
-            std::memcpy(drows, anchor_rows, sizeof(anchor_rows));
-            for (int j = 0; j < nd; ++j) {
-                const int32_t dt = solo_draft_[j];
-                basalt::kernels::ngram_rows(&dt, ple_prev, 1, pss->ple.consts, drows + (size_t) (j + 1) * basalt::kernels::PLE_N_HEADS);
-                ple_prev[0] = ple_prev[1];
-                ple_prev[1] = dt;
-            }
-            pss->ple.table->prefetch_batch(drows, (size_t) (nd + 1));
-        }
+    // Overlap the adaptive expert-tier ranking, residency upload, and background WC swap staging (~0.25-0.40 ms CPU)
+    // underneath DFlash2's ~1.0 ms GPU execution so round_begin() pays ~0 ms on the inter-window critical path.
+    static const bool adapt_overlap = basalt::core::exp_flag("adapt_overlap", 1) != 0;
+    if (adapt_overlap && batch_adapt && !o.reproducible && stages.empty() &&
+        slots_running_ <= 1 && !peer.valid() && xpeers.empty() && !regrow_due_) {
+        apply_pending(false);
+        std::string ae;
+        if (!run_batch_adapt(ae)) return {Status::Error, ae};
+        ba_done_early_ = true;
     }
+    solo_df_pending_ = true;
     return {};
 }
 
 Result QfnEngine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
+    if (solo_df_pending_) {
+        solo_df_pending_ = false;
+        const cudaStream_t s = ver.stream();
+        solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
+        if (basalt::core::diagnostics().profile)
+            g_df_total_ms += std::chrono::duration<double, std::milli>(Clock::now() - solo_df_t0_).count();
+        if (solo_df_ple_pf_ && solo_n_ > 0) {
+            basalt::core::SessionState* const pss = solo_bound_ != nullptr ? solo_bound_ : &ss;
+            if (pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr) {
+                static const bool drawn_table = basalt::core::exp_flag("dflash_drawn_cum", 1) != 0;
+                const bool use_drawn = drawn_table && solo_sample_.temperature > 0.0f;
+                const auto tbl = use_drawn ? basalt::core::DraftCumTable::Dflash2Drawn : basalt::core::DraftCumTable::Dflash2;
+                const float th = use_drawn ? solo_cum_drawn_.th() : solo_cum_.th();
+                const int max_d = std::min({solo_n_, std::max(0, S - 1), (int) basalt::kernels::kVerifyMaxT - 1});
+                int nd = 0;
+                while (nd < max_d && basalt::core::draft_keep(tbl, solo_conf_, nd, th)) ++nd;
+                if (nd > 0) {
+                    uint32_t drows[basalt::kernels::kVerifyMaxT * basalt::kernels::PLE_N_HEADS];
+                    std::memcpy(drows, solo_df_anchor_rows_, sizeof(solo_df_anchor_rows_));
+                    int32_t ple_prev[2] = {solo_df_ple_prev_[0], solo_df_ple_prev_[1]};
+                    for (int j = 0; j < nd; ++j) {
+                        const int32_t dt = solo_draft_[j];
+                        basalt::kernels::ngram_rows(&dt, ple_prev, 1, pss->ple.consts, drows + (size_t) (j + 1) * basalt::kernels::PLE_N_HEADS);
+                        ple_prev[0] = ple_prev[1];
+                        ple_prev[1] = dt;
+                    }
+                    pss->ple.table->prefetch_batch(drows, (size_t) (nd + 1));
+                }
+            }
+        }
+        solo_df_ple_pf_ = false;
+    }
     n = std::min(solo_n_, max_n);
     std::copy(solo_draft_, solo_draft_ + n, ids);
     std::copy(solo_conf_, solo_conf_ + n, conf);

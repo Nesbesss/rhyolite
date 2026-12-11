@@ -614,7 +614,15 @@ private:
     bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
     std::string solo_early_err_;
     bool solo_own_ = false;
+    basalt::core::Dflash2Drafter::DraftSample solo_sample_{};   // sampling params for exact speculative rejection drafting
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
+    basalt::core::DraftCumAdapt solo_cum_drawn_{basalt::core::DraftCumTable::Dflash2Drawn};
+    bool solo_df_pending_ = false;
+    bool solo_df_ple_pf_ = false;
+    int32_t solo_df_ple_prev_[2] = {0, 0};
+    uint32_t solo_df_anchor_rows_[basalt::kernels::PLE_N_HEADS] = {};
+    Clock::time_point solo_df_t0_{};
+    bool ba_done_early_ = false;   // adaptive tier step already ran while DFlash2 executed on GPU
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
     bool solo_rule_on_ = false;
     bool solo_skip_on_ = false;   // mtp_skip: a round makes no drafts when the rule expects none to pay
@@ -650,6 +658,7 @@ private:
     bool read_windows_ok(int64_t a, int64_t b) const;
     bool read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e);
     bool round_begin(int running, std::string& e);
+    bool run_batch_adapt(std::string& e);
     /// The running totals behind a window's time (core/window_parts.hpp), over both verifier chains.
     bool window_parts(basalt::core::WindowParts& p) const;
     basalt::model::Result probe_env(basalt::program::ProbeEnv& env);

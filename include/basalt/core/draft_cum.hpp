@@ -23,16 +23,22 @@ namespace basalt::core {
 /// The drafter whose bin table the rule reads: the one the pack carries and the engine runs.  Each table is set for its
 /// own drafter, since a deeper window costs each drafter's model a different amount.
 enum class DraftCumTable : int {
-    Mtp,       ///< the MTP chain (draft head + MTP layer, one token a step)
-    Dflash2,   ///< the DFlash2 block drafter
+    Mtp,           ///< the MTP chain (draft head + MTP layer, one token a step)
+    Dflash2,       ///< the DFlash2 block drafter (greedy / non-drawn drafts)
+    Dflash2Drawn,  ///< the DFlash2 block drafter under exact speculative rejection sampling (dflash_draw=1)
 };
 
 /// The acceptance rate the rule assigns a sampled draft by its probability bin.
 ///  - DFlash2: the acceptance measured over 76,100 verified DFlash2 windows (the bin below 0.30 was never observed).
+///  - DFlash2Drawn: calibrated under exact speculative rejection sampling (dflash_draw=1, dflash_temp_scale=0.50),
+///    where lower-confidence bins (0.30..0.50) accept ~41% instead of ~32% so T=2 pays over T=1.
 ///  - MTP: the bins the rule was tuned with before the DFlash2 calibration.  The MTP chain on a pack that streams
 ///    experts from RAM pays for every extra verified token in expert reads, so the lower values (shorter windows)
 ///    give more tokens a second there.
 DRAFT_CUM_HD inline float draft_cum_acc(DraftCumTable t, float p) {
+    if (t == DraftCumTable::Dflash2Drawn)
+        return p < 0.30f ? 0.20f : p < 0.50f ? 0.41f : p < 0.70f ? 0.52f : p < 0.80f ? 0.63f
+             : p < 0.90f ? 0.74f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;
     if (t == DraftCumTable::Dflash2)
         return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f : p < 0.70f ? 0.50f : p < 0.80f ? 0.64f
              : p < 0.90f ? 0.75f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;

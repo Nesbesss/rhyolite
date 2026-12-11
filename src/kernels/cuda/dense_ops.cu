@@ -740,21 +740,72 @@ __device__ int candidate_pick(const float* row, const float* score, int top, int
     } else {
         z = 1.0f;
     }
+    const float temp = draw.dyn ? draw.dyn->temperature : draw.temperature;
+    const float top_p = draw.dyn ? draw.dyn->top_p : 1.0f;
+    const float min_p = draw.dyn ? draw.dyn->min_p : 0.0f;
+    const int32_t top_k = draw.dyn ? draw.dyn->top_k : 0;
+    const uint64_t seed = draw.dyn ? draw.dyn->seed : draw.seed;
+    const int64_t pos0 = draw.dyn ? draw.dyn->pos0 : draw.pos0;
     int pick = best;
-    if (draw.temperature > 0.0f && finite_best) {
-        const float inv_t = 1.0f / draw.temperature;
-        float zt = 0.0f;
-        for (int k = 0; k < top; ++k) {
-            if (score[k] > -INFINITY)
-                zt += (score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t);
+    if (temp > 0.0f && finite_best) {
+        const float inv_t = 1.0f / temp;
+        const bool do_filter = (top_k > 0 && top_k < top) || (top_p > 0.0f && top_p < 1.0f) || (min_p > 0.0f);
+        float w[64];
+        for (int k = 0; k < top; ++k) w[k] = 0.0f;
+        if (do_filter) {
+            int ord[64];
+            int m = 0;
+            for (int k = 0; k < top; ++k) {
+                const int32_t ck = __float_as_int(row[2 + 2 * k]);
+                if (ck >= 0 && !isnan(score[k]) && score[k] > -INFINITY) ord[m++] = k;
+            }
+            for (int i = 1; i < m; ++i) {
+                const int idx = ord[i];
+                const float sc = score[idx];
+                int j = i - 1;
+                while (j >= 0 && score[ord[j]] < sc) { ord[j + 1] = ord[j]; --j; }
+                ord[j + 1] = idx;
+            }
+            if (top_k > 0 && top_k < m) m = top_k;
+            int n_keep = m;
+            if (n_keep > 1 && top_p > 0.0f && top_p < 1.0f) {
+                float z1 = 0.0f;
+                for (int i = 0; i < n_keep; ++i) z1 += expf(score[ord[i]] - best_s);
+                float c1 = 0.0f;
+                int cut = n_keep;
+                for (int i = 0; i < n_keep; ++i) {
+                    c1 += expf(score[ord[i]] - best_s) / z1;
+                    if (c1 >= top_p) { cut = i + 1; break; }
+                }
+                if (cut < n_keep) n_keep = cut;
+            }
+            if (n_keep > 1 && min_p > 0.0f) {
+                const float thr = best_s + logf(min_p);
+                for (int i = 1; i < n_keep; ++i)
+                    if (score[ord[i]] < thr) { n_keep = i; break; }
+            }
+            for (int i = 0; i < n_keep; ++i) {
+                const int k = ord[i];
+                w[k] = (score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t);
+            }
+        } else {
+            for (int k = 0; k < top; ++k) {
+                const int32_t ck = __float_as_int(row[2 + 2 * k]);
+                if (ck >= 0 && !isnan(score[k]) && score[k] > -INFINITY)
+                    w[k] = (score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t);
+            }
         }
-        const float u = philox_uniform(draw.seed, (uint64_t) (draw.pos0 + p), kPhiloxDraft) * zt;
+        float zt = 0.0f;
+        for (int k = 0; k < top; ++k) zt += w[k];
+        if (!(zt > 0.0f)) {
+            w[best] = 1.0f;
+            zt = 1.0f;
+        }
+        const float u = philox_uniform(seed, (uint64_t) (pos0 + p), kPhiloxDraft) * zt;
         float cum = 0.0f;
         bool found = false;
         for (int k = 0; k < top; ++k) {
-            const float e = score[k] > -INFINITY
-                                ? ((score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t))
-                                : 0.0f;
+            const float e = w[k];
             if (draw.q_p) draw.q_p[(size_t) p * top + k] = e / zt;
             cum += e;
             if (!found && e > 0.0f && u < cum) { pick = k; found = true; }

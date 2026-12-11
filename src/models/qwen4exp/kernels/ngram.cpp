@@ -15,11 +15,18 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <vector>
 #include <stdexcept>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
 
@@ -176,6 +183,7 @@ struct PleTable::Impl {
     basalt::ngram::PleReader::Ticket ticket;
     bool pending = false;
     bool locked = false;
+    std::atomic<bool> warmed{false};
     uint32_t rows[PLE_N_HEADS] = {};
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     // The ring holds `n_prefetch` tokens in order: token t's rows at prefetch_keys[t * 16], their bytes at
@@ -366,6 +374,82 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->n_rows = n_rows;
         impl_->data = impl_->reader.ram_data();
         impl_->locked = impl_->reader.locked();
+    } else if (io.mode == PleIo::Mmap && !io.lock && impl_->data != nullptr) {
+#if defined(__linux__)
+        const uintptr_t p0 = reinterpret_cast<uintptr_t>(impl_->data) & ~uintptr_t(4095u);
+        const size_t plen = (size_t) ((reinterpret_cast<uintptr_t>(impl_->data) + need + 4095u - p0) & ~uintptr_t(4095u));
+        (void) ::madvise(reinterpret_cast<void*>(p0), plen, MADV_RANDOM);
+        static const bool do_warm = basalt::core::exp_flag("ple_mmap_warm", 1) != 0;
+        static const uint64_t min_avail_kb = (uint64_t) std::max(512.0, basalt::core::exp_flag("ple_mmap_min_avail_mib", 2560.0)) * 1024ull;
+        if (do_warm) {
+            auto mem_avail_kb = []() -> uint64_t {
+                FILE* f = std::fopen("/proc/meminfo", "r");
+                if (!f) return 0;
+                char line[256];
+                uint64_t kb = 0;
+                while (std::fgets(line, sizeof line, f)) {
+                    if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+                        std::sscanf(line + 13, "%llu", (unsigned long long*) &kb);
+                        break;
+                    }
+                }
+                std::fclose(f);
+                return kb;
+            };
+            const uint64_t table_offset = impl_->file->data_start() + t->offset;
+            const int fd = ::open(gguf_path.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                (void) ::posix_fadvise(fd, (off_t) table_offset, (off_t) need, POSIX_FADV_SEQUENTIAL);
+                constexpr size_t kChunk = 4u << 20;
+                std::vector<uint8_t> buf(kChunk);
+                std::vector<unsigned char> mc((kChunk >> 12) + 2);
+                const auto wt0 = std::chrono::steady_clock::now();
+                uint64_t disk_bytes = 0;
+                bool complete = true;
+                size_t chunk_i = 0;
+                for (uint64_t off = 0; off < need; off += kChunk, ++chunk_i) {
+                    if ((chunk_i & 15u) == 0) {
+                        const uint64_t avail = mem_avail_kb();
+                        if (avail > 0 && avail < min_avail_kb) {
+                            basalt::log::info("basalt ple", "PLE mmap warm stopped at %.2f/%.2f GiB (MemAvailable %.2f GiB)",
+                                              (double) off / (1024.0 * 1024.0 * 1024.0),
+                                              (double) need / (1024.0 * 1024.0 * 1024.0),
+                                              (double) avail / (1024.0 * 1024.0));
+                            complete = false;
+                            break;
+                        }
+                    }
+                    const size_t len = (size_t) std::min<uint64_t>(kChunk, need - off);
+                    const uintptr_t a0 = reinterpret_cast<uintptr_t>(impl_->data + off) & ~uintptr_t(4095u);
+                    const uintptr_t a1 = (reinterpret_cast<uintptr_t>(impl_->data + off + len) + 4095u) & ~uintptr_t(4095u);
+                    const size_t np = (size_t) ((a1 - a0) >> 12);
+                    bool resident = false;
+                    if (np <= mc.size() && ::mincore(reinterpret_cast<void*>(a0), (size_t) (a1 - a0), mc.data()) == 0) {
+                        unsigned char all = 1;
+                        for (size_t i = 0; i < np; ++i) all &= mc[i];
+                        resident = (all & 1u) != 0;
+                    }
+                    if (resident) continue;
+                    size_t got = 0;
+                    while (got < len) {
+                        const ssize_t r = ::pread(fd, buf.data() + got, len - got, (off_t) (table_offset + off + got));
+                        if (r <= 0) { complete = false; break; }
+                        got += (size_t) r;
+                    }
+                    if (!complete) break;
+                    disk_bytes += got;
+                }
+                ::close(fd);
+                if (complete) {
+                    impl_->warmed.store(true, std::memory_order_release);
+                    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - wt0).count();
+                    basalt::log::info("basalt ple", "PLE mmap warm: %.2f GiB cached in %.1f s (%.2f GiB read from disk, 0 locked RAM)",
+                                      (double) need / (1024.0 * 1024.0 * 1024.0), sec,
+                                      (double) disk_bytes / (1024.0 * 1024.0 * 1024.0));
+                }
+            }
+        }
+#endif
     }
     impl_->mode = io.mode;
     return true;
@@ -387,7 +471,7 @@ void PleTable::wait_prefetches() {
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
     if (impl_->mode != PleIo::Direct) {
-        if (!impl_->locked && !impl_->reader.ram_staged())
+        if (!impl_->locked && !impl_->reader.ram_staged() && !impl_->warmed.load(std::memory_order_acquire))
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
         return;
     }
@@ -408,7 +492,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 
 void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
     if (impl_->mode != PleIo::Direct) {
-        if (!impl_->locked && !impl_->reader.ram_staged())
+        if (!impl_->locked && !impl_->reader.ram_staged() && !impl_->warmed.load(std::memory_order_acquire))
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows, n_tokens * PLE_N_HEADS);
         return;
     }
@@ -427,6 +511,7 @@ void PleTable::close() {
     impl_->reader.close();
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
+    impl_->warmed.store(false, std::memory_order_release);
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
@@ -502,7 +587,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
         impl_->pending = true;
     }
-    if (!impl_->locked && !impl_->reader.ram_staged())
+    if (!impl_->locked && !impl_->reader.ram_staged() && !impl_->warmed.load(std::memory_order_acquire))
         basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     return true;
 }
@@ -583,7 +668,7 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
-    if ((impl_->locked || impl_->reader.ram_staged()) && impl_->data != nullptr && n >= 1024) {
+    if ((impl_->locked || impl_->reader.ram_staged() || impl_->warmed.load(std::memory_order_acquire)) && impl_->data != nullptr && n >= 1024) {
         struct Ctx { const Impl* im; const uint32_t* rows; float* out; size_t n; } ctx{impl_, rows, out, n};
         constexpr size_t kChunk = 128;
         gather_pool().run([](const void* p, size_t c) {
@@ -600,7 +685,7 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
     constexpr size_t kStep = 256;
     for (size_t i0 = 0; i0 < n; i0 += kStep) {
         const size_t k = std::min(kStep, n - i0);
-        if (!impl_->locked && !impl_->reader.ram_staged())
+        if (!impl_->locked && !impl_->reader.ram_staged() && !impl_->warmed.load(std::memory_order_acquire))
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows + i0, k);
         for (size_t j = 0; j < k; ++j) {
             const size_t i = i0 + j;
@@ -698,7 +783,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
-    if (!impl_->locked)
+    if (!impl_->locked && !impl_->warmed.load(std::memory_order_acquire))
         basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * impl_->hd);
 }
