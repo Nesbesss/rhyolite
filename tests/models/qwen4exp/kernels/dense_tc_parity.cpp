@@ -15,6 +15,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "i8row_check.hpp"
 
 #include <cuda_runtime.h>
 
@@ -202,6 +203,11 @@ bool parity(const Case& c, cudaStream_t s) {
     }
     const double rms = std::sqrt(sd / std::max(sr, 1e-300));
     bool ok = bits == 0 && nonfinite == 0 && rms < 1e-3;
+    if (c.type == basalt::kernels::kNativeI8Row && c.n_in == 4096 && c.n_out == 2048) {
+        std::vector<uint8_t> xh(qcol * 8);
+        if (!ck(cudaMemcpy(xh.data(), xq, xh.size(), cudaMemcpyDeviceToHost), "int8 rows")) return false;
+        ok &= i8row_check::compare(c.name, w.data(), xh.data(), got.data() + 8 * TM * c.n_out, c.n_in, c.n_out, 8);
+    }
     if (c.type == 8) {   // against float64, for every T's columns; native_mmvq's own error alongside
         std::vector<uint8_t> xh(qcol * TM);
         cudaMemcpy(xh.data(), xq, xh.size(), cudaMemcpyDeviceToHost);

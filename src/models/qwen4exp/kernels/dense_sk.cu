@@ -1,5 +1,4 @@
-// src/models/qwen4exp/kernels/dense_sk.cu - int8-row projections of a decode window of any width: tiles of 1 to 8 tokens
-// in one pass over the weights, and windows past 8 tokens in dense_sk_mma_kernel, the same arithmetic on tensor cores.
+// src/models/qwen4exp/kernels/dense_sk.cu - int8-row projections with the same arithmetic for every decode width.
 // In the tile kernel a warp owns a weight row and every lane holds a contiguous run of it in registers before the
 // activations arrive (the loads are in flight beside the previous kernel's tail); the window's q8_1 rows are staged in shared memory
 // once per CTA.  The shape follows NInfer's sliced-K projection kernels (Apache-2.0).
@@ -173,7 +172,7 @@ __device__ __forceinline__ void cp16z(void* dst, const void* src, bool valid) { 
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
 
-constexpr int kMmaWideFrom = 8;   // windows of more columns take the tensor-core form
+constexpr int kMmaWideFrom = 8;
 constexpr int kMmaBias = 0x4B400000;   // 1.5 * 2^23 as a float's bits
 // the shared offset of 16-byte piece j (0..7) of row r of a 128-byte-row tile: swizzled so ldmatrix's eight rows hit
 // distinct banks
@@ -369,6 +368,11 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
     // columns (its weights read in more CTAs).  The tile shapes are the fastest measured on the RTX 5090 at each width.
     const int rows = n0 + n1;
     const bool by128 = n0 % 128 == 0 && n1 % 128 == 0;
+    // The output projection has enough 32-row tiles for the tensor-core chain even at a single column.
+    if (ncols <= 8 && n1 == 0 && CH == 8 && n0 == 2048) {
+        launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        return;
+    }
     if (ncols > kMmaWideFrom && n0 % 64 == 0 && n1 % 64 == 0 && (rows > 2048 || ncols > 32)) {
         if (rows >= 4096 && by128) {
             if (ncols <= 32) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
