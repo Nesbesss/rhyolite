@@ -869,7 +869,7 @@ bool lazy_tests(cudaStream_t s) {
                 worst = std::max(worst, d);
             }
         }
-        for (int blocks : {1, 7, 32, 170}) {
+        for (int blocks : {1, 7, 9, 18, 32, 36, 170}) {
             // one launch owing every layer; then the window's form with each go pattern class
             for (int form = 0; form < 4; ++form) {
                 reset();
