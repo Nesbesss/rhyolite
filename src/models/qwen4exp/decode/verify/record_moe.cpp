@@ -8,6 +8,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -66,8 +67,12 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         // projection weights into L2 while this layer's combine waits
         const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
         if (lz_next) {
+            // On the 36-SM A3B path the extra L2 reads contend with the
+            // routed experts. Keep the same commit at the same graph node.
+            const bool light = v_.fin_blocks_ == 36 &&
+                               basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape;
             GdnLazyPf pf;
-            {
+            if (!light) {
                 const LayerView nv(wt, l + 1);
                 const char* names_gdn[] = {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"};
                 const char* names_qsa[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight",
@@ -105,7 +110,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
                             lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
-                            v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, v_.fin_blocks_, &pf);
+                            v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_,
+                            light ? v_.fin_blocks_ / 2 : v_.fin_blocks_, light ? nullptr : &pf);
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
