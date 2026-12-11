@@ -243,6 +243,7 @@ __device__ __forceinline__ void load_full_row(const uint8_t* __restrict__ hi6,
 // prevent hoisting across pdl_wait().
 template <int NB, int NC>
 __global__ void __launch_bounds__(kWpb * kWarp) i8p_screen_kernel(const uint8_t* __restrict__ hi6,
+                                                                  const uint8_t* __restrict__ low,
                                                                   const float* __restrict__ scales,
                                                                   const float* __restrict__ res_l2,
                                                                   const int8_t* x_codes,
@@ -317,6 +318,7 @@ __global__ void __launch_bounds__(kWpb * kWarp) i8p_screen_kernel(const uint8_t*
 
     // Each warp scans strictly disjoint rows; lane j tracks this warp's max lower bound for column j.
     float lmax_lane = __int_as_float(0xff800000);   // -inf
+    int best_row = -1, best_hi = 0;
     for (int row = row0; row < n_out; row += stride) {
         const int nrow = row + stride;
         Hi6Row<NB> nxt;
@@ -376,10 +378,43 @@ __global__ void __launch_bounds__(kWpb * kWarp) i8p_screen_kernel(const uint8_t*
                 const float c = mid_f * sp;
                 const float hw = err_i * fabsf(sp) * 1.001f + fabsf(c) * 1e-5f + 1e-5f;
                 y[(size_t) lane * (size_t) n_out + row] = c + hw;
-                lmax_lane = fmaxf(lmax_lane, c - hw);
+                if (c - hw > lmax_lane) {
+                    lmax_lane = c - hw;
+                    best_row = row;
+                    best_hi = 4 * U - 128 * sa_i;
+                }
             }
         }
         cur = nxt;
+    }
+
+    if constexpr (NB == 64) {
+        // Each warp's winning lower bound identifies a distinct vocabulary row for this column.
+        // Resolve its low two bits and use the exact score as a tighter lower bound.
+        if (keep > 1) {
+#pragma unroll 1
+            for (int j = 0; j < NC; ++j) {
+                const int winner = __shfl_sync(0xffffffffu, best_row, j);
+                if (winner < 0) continue;
+                const uint2* lp = reinterpret_cast<const uint2*>(low) + (size_t) winner * NB;
+                int tail = 0;
+#pragma unroll
+                for (int b = lane; b < NB; b += 32) {
+                    const uint2 r = __ldg(lp + b);
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const int4 a = sx[j][i][b];
+                        const uint32_t v = i ? r.y : r.x;
+                        tail = DP4A((int) (v & 0x03030303u), a.x, tail);
+                        tail = DP4A((int) ((v >> 2) & 0x03030303u), a.y, tail);
+                        tail = DP4A((int) ((v >> 4) & 0x03030303u), a.z, tail);
+                        tail = DP4A((int) ((v >> 6) & 0x03030303u), a.w, tail);
+                    }
+                }
+                tail = __reduce_add_sync(0xffffffffu, tail);
+                if (lane == j) lmax_lane = i8p_epilogue(best_hi + tail, sa_s[lane], __ldg(scales + winner));
+            }
+        }
     }
 
     // Disjoint per-warp lower-bound maxima -> tight K-th threshold across gridDim.x * kWpb distinct rows.
@@ -617,7 +652,7 @@ void launch_i8p_vhead(const void* plane, int n_out, const int8_t* x_codes, const
     scr_g = std::min(scr_g, max_scr);
 
     launch_pdl(i8p_screen_kernel<NB, NC>, dim3((unsigned) scr_g), dim3(kWpb * kWarp), (size_t) 0, s,
-               hi6, scales, res_l2, x_codes, x_scales, y, n_out, keep_d, vs);
+               hi6, low, scales, res_l2, x_codes, x_scales, y, n_out, keep_d, vs);
 
     int grid = ex_g;
     if ((long long) grid * kListCap < n_out) grid = (n_out + kListCap - 1) / kListCap;

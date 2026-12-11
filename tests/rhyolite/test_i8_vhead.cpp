@@ -222,6 +222,44 @@ int main(int argc, char** argv) {
         }
     }
 
+    // A dyadic scale makes the activation codes exact. Check the same input in every lane against double.
+    std::vector<float> repeated(N * maxT);
+    for (int k = 0; k < N; ++k) repeated[k] = (float) (k == 0 ? 127 : ud(rng)) / 32.0f;
+    for (int t = 1; t < maxT; ++t) std::copy_n(repeated.data(), N, repeated.data() + t * N);
+    std::vector<double> cpu(V);
+    for (int r = 0; r < V; ++r) {
+        double sum = 0;
+        for (int k = 0; k < N; ++k) sum += (double) h_w[(size_t) r * N + k] * repeated[k];
+        cpu[r] = sum * h_sw[r];
+    }
+    ck(cudaMemcpy(d_x, repeated.data(), repeated.size() * 4, cudaMemcpyHostToDevice), "repeated x");
+    const int top = 20;
+    ck(cudaMemcpy(d_keep, &top, 4, cudaMemcpyHostToDevice), "top");
+    std::iota(idx.begin(), idx.end(), 0);
+    std::partial_sort(idx.begin(), idx.begin() + top, idx.end(), [&](int a, int b) {
+        return (float) cpu[a] != (float) cpu[b] ? (float) cpu[a] > (float) cpu[b] : a < b;
+    });
+    double max_abs = 0, max_rel = 0;
+    for (int T = 1; T <= maxT; ++T) {
+        basalt::kernels::w8a8_quantize(d_x, &key_tag, N, T, nullptr);
+        basalt::kernels::w8a8_head_vhead(d_head, N, V, &key_tag, T, d_y, d_keep, d_scr, nullptr);
+        ck(cudaMemcpy(h_tst.data(), d_y, (size_t) T * V * 4, cudaMemcpyDeviceToHost), "repeated scores");
+        for (int t = 0; t < T; ++t) {
+            const float* y = h_tst.data() + (size_t) t * V;
+            for (int j = 0; j < top; ++j) {
+                const int r = idx[j];
+                const double err = std::fabs(cpu[r] - y[r]);
+                max_abs = std::max(max_abs, err);
+                max_rel = std::max(max_rel, err / std::max(1e-12, std::fabs(cpu[r])));
+                if (fbits((float) cpu[r]) != fbits(y[r])) {
+                    std::fprintf(stderr, "FAIL repeated T=%d t=%d row=%d cpu=%.9g gpu=%.9g\n", T, t, r, cpu[r], y[r]);
+                    return 1;
+                }
+            }
+        }
+    }
+    std::printf("top %d vs double, widths 1..8: max abs %.6g, max rel %.6g\n", top, max_abs, max_rel);
+
     // Also test all-zero activation and mapped rows (MTP path)
     std::vector<float> zeros(N, 0.0f);
     ck(cudaMemcpy(d_x, zeros.data(), N * 4, cudaMemcpyHostToDevice), "z");
