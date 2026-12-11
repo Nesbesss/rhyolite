@@ -429,12 +429,18 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     lp_ = (float*) dev((size_t) RB * kernels::kLogprobStride * 4, ok);
     tok_ = (int32_t*) dev((size_t) (4 * RB + 64) * 4, ok);   // draft_batch: the tokens, then 3 positions a row
     picks_ = (int32_t*) dev((size_t) (RB + 64) * 4, ok);
-    ids_ = (int32_t*) dev((size_t) (RB + 64) * 4, ok);
-    conf_ = (float*) dev((size_t) (RB + 64) * 4, ok);
     if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess) {
+        cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocMapped) != cudaSuccess) {
         err = "dflash2: out of device memory for its rings and scratch";
+        return false;
+    }
+    // Let the selector publish its few words directly. A D2H copy here
+    // can queue behind a whole round of expert evictions. Both take paths
+    // already wait for the producer before reading these pinned buffers.
+    if (cudaHostGetDevicePointer((void**) &ids_, h_ids_, 0) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &conf_, h_conf_, 0) != cudaSuccess) {
+        err = "dflash2: could not map draft output buffers";
         return false;
     }
     cudaMemset(picks_, 0, (size_t) (RB + 64) * 4);
@@ -996,8 +1002,6 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
                             nullptr, nullptr, pairs_, hot_pred_, hot_succ_, hot_idx_);
     if (subprof) cudaEventRecord(sp_ev[5], s);
     pdl.reset();
-    cudaMemcpyAsync(h_ids_, ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
-    cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
     if (subprof) {
         cudaEventSynchronize(sp_ev[5]);
         for (int i = 0; i < 5; ++i) {
@@ -1195,12 +1199,11 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_ + r1 * kernels::kLogprobStride, lp_scr_, s);
         }
     }
+    const size_t out_off = (size_t) out0 * D1;
     kernels::candidate_path_slots(lp_ + (size_t) kernels::kLogprobStride, kernels::kLogprobStride, c_.top_k, selh_ + (size_t) c_.rank,
-                                  pred_, succ_, c_.rank, tok_, D1, ids_, conf_, count, (int64_t) B * kernels::kLogprobStride,
+                                  pred_, succ_, c_.rank, tok_, D1, ids_ + out_off, conf_ + out_off, count, (int64_t) B * kernels::kLogprobStride,
                                   (int64_t) B * c_.rank, B, D1, s);
     pdl.reset();
-    cudaMemcpyAsync(h_ids_ + (size_t) out0 * D1, ids_, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
-    cudaMemcpyAsync(h_conf_ + (size_t) out0 * D1, conf_, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: batch draft failed on the device"; return false; }
     return true;
 }
