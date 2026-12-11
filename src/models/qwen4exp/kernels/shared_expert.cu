@@ -102,8 +102,71 @@ constexpr bool fused_swiglu_q81_enabled() { return true; }
 // rows a shared_expert_multi call runs at once (the products' column cap); a chunk's down input takes its own rows of
 // x's q8_1 (n_ff <= n_embd)
 constexpr int kSharedMultiRows = 320;
-// silu(gate) * up into the down projection: one launch where the down rows are int8 (each block quantizes the input
-// itself, the same bits), else the q8_1 kernel and the projection
+// One warp per chain of native_i8row_mmvq, working on 16 rows by up to 8 columns. An integer dot gives each
+// 32-value block's exact sum. The four chains and the final row scale keep the order of the single-column path.
+template<int K, int M, bool Pair>
+__device__ __forceinline__ void shared_i8_stage(int block, int tid, const int* w0, const int* w1, const int* x,
+                                               float* y0, float* y1, int cols) {
+    constexpr int nb = K / 32;
+    const int tid4 = tid & 3, g = (tid & 31) >> 2, warp = tid >> 5;
+    const bool second = Pair && block >= M / 16;
+    const int row = block % (M / 16) * 16;
+    const int* w = second ? w1 : w0;
+    const int* a = w + (row + g) * (K / 4) + tid4 + warp * 8;
+    // A q8_1 block is nine words. Each lane supplies one column's codes and uses two columns' scales.
+    const int* b = x + min(g, cols - 1) * (nb * 9) + warp * 9;
+    const int* x0 = x + min(tid4 * 2, cols - 1) * (nb * 9) + warp * 9;
+    const int* x1 = x + min(tid4 * 2 + 1, cols - 1) * (nb * 9) + warp * 9;
+    float acc[4] = {};
+    pdl_wait();
+    pdl_launch_dependents();
+#pragma unroll 2
+    for (int k = 0; k < nb / 4; ++k) {
+        const int* p = a + k * 32;
+        const int b0 = b[k * 36 + 1 + tid4], b1 = b[k * 36 + 5 + tid4];
+        const float d0 = __low2float(*reinterpret_cast<const half2*>(x0 + k * 36));
+        const float d1 = __low2float(*reinterpret_cast<const half2*>(x1 + k * 36));
+        int d[4];
+        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+            : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+            : "r"(p[0]), "r"(p[2 * K]), "r"(p[4]), "r"(p[4 + 2 * K]), "r"(b0), "r"(b1), "r"(0));
+        acc[0] = fmaf(d0, (float) d[0], acc[0]);
+        acc[1] = fmaf(d1, (float) d[1], acc[1]);
+        acc[2] = fmaf(d0, (float) d[2], acc[2]);
+        acc[3] = fmaf(d1, (float) d[3], acc[3]);
+    }
+    __shared__ float part[4][128];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) part[warp][(tid & 31) + j * 32] = acc[j];
+    __syncthreads();
+    const int r = tid % 16, col = tid / 16;
+    if (col >= cols) return;
+    const int i = (r & 7) * 4 + col / 2 + 32 * (r / 8 * 2 + col % 2);
+    const float v = __fadd_rn(__fadd_rn(part[0][i], part[1][i]), __fadd_rn(part[2][i], part[3][i]));
+    const float scale = reinterpret_cast<const float*>(w + K / 4 * M)[row + r];
+    (second ? y1 : y0)[col * M + row + r] = __fmul_rn(v, scale);
+}
+
+template<int K, int M, bool Pair>
+__global__ void __launch_bounds__(128) shared_i8_kernel(const void* w0, const void* w1, const void* x, float* y0,
+                                                        float* y1, int cols) {
+    shared_i8_stage<K, M, Pair>(blockIdx.x, threadIdx.x, (const int*) w0, (const int*) w1, (const int*) x, y0, y1, cols);
+}
+
+// Gate and up share a grid. Quantize their product once for all the down rows.
+bool shared_i8(const NativeSharedWeights& nw, float* gate, float* up, float* out, int64_t n_ff, int64_t n_embd,
+               int n_tok, cudaStream_t s) {
+    if (n_embd != 2048 || n_ff != 512 || n_tok > 8 || nw.gate_type != kNativeI8Row ||
+        nw.up_type != kNativeI8Row || nw.down_type != kNativeI8Row) return false;
+    launch_pdl(shared_i8_kernel<2048, 512, true>, dim3(64), dim3(128), 0, s, nw.gate_data, nw.up_data,
+               (const void*) nw.q8_1, gate, up, n_tok);
+    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, 512, n_tok, s);
+    launch_pdl(shared_i8_kernel<512, 2048, false>, dim3(128), dim3(128), 0, s, nw.down_data, (const void*) nullptr,
+               (const void*) nw.q8_1, out, (float*) nullptr, n_tok);
+    return true;
+}
+
+// silu(gate) * up into the down projection: one launch for supported int8 rows, else the q8_1 kernel and the projection
 void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* up, float* out, int64_t n_ff,
                  int64_t n_embd, int n_tok, void* stream) {
     if (nw.down_type == kNativeI8Row && native_i8row_swiglu_down_supported((int) n_ff, n_tok, nw.down_data)) {
@@ -138,15 +201,7 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         return;
     }
     native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
-    const void* x_q8_1 = nw.q8_1;
-    if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
-        const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
-        native_i8row_mmvq_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
-    } else {
-        native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-        native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
-    }
-    swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
+    shared_expert_multi_rows(n_tok, nw, gate, up, out, n_embd, n_ff, stream);
     if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
     if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
@@ -176,20 +231,20 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
         (stream2 != nullptr && join == nullptr))
         throw std::invalid_argument("shared_expert_multi_rows: needs tokens, native weights, rows and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
-    if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
-        const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
-        native_i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
-    } else {
-    native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-    if (stream2 != nullptr) {
-        native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream2);
-        cudaEventRecord((cudaEvent_t) join, (cudaStream_t) stream2);
-        cudaStreamWaitEvent(cs, (cudaEvent_t) join, 0);
-    } else {
-        native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    if (!shared_i8(nw, gate, up, out, n_ff, n_embd, n_tok, cs)) {
+        if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {
+            const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
+            native_i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
+        } else {
+            native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+            native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream2 ? stream2 : stream);
+            if (stream2 != nullptr) {
+                cudaEventRecord((cudaEvent_t) join, (cudaStream_t) stream2);
+                cudaStreamWaitEvent(cs, (cudaEvent_t) join, 0);
+            }
+        }
+        swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
     }
-    }
-    swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi_rows: ") + cudaGetErrorString(e));
 }
