@@ -15,9 +15,11 @@
 //      checked the same way - it is computed and required to differ.
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "i8row_check.hpp"
 
 #include <cuda_runtime.h>
 
@@ -27,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -75,6 +78,73 @@ float s2_weight(const std::vector<uint8_t>& codes, const std::vector<float>& sca
     const uint8_t byte = codes[(size_t) (row * (n_in / 4) + i / 4)];
     const int code = (byte >> ((i % 4) * 2)) & 3;
     return (float) (code - 1) * scales[(size_t) (row * (n_in / 64) + i / 64)];
+}
+
+// A zero shared gate scales the projection by exactly 1/2. Compare each row with the fused one-row launch.
+bool check_i8row() {
+    namespace K = basalt::kernels;
+    constexpr int n = 2048, f = 512, cap = 8;
+    std::mt19937 rng(78);
+    auto copy = [](const auto& v) {
+        typename std::decay_t<decltype(v)>::value_type* p;
+        const size_t size = v.size() * sizeof(*p);
+        check(cudaMalloc(&p, size), "allocate");
+        check(cudaMemcpy(p, v.data(), size, cudaMemcpyHostToDevice), "upload");
+        return p;
+    };
+    const auto w = i8row_check::matrix(f, n, rng);
+    const auto w_gate = i8row_check::matrix(n, f, rng), w_up = i8row_check::matrix(n, f, rng);
+    auto *wg = copy(w_gate), *wu = copy(w_up), *wd = copy(w);
+    std::vector<float> input(n * cap), got(n * cap), ref(n * cap);
+    std::normal_distribution<float> normal;
+    for (float& x : input) x = normal(rng);
+    std::copy_n(input.begin(), n, input.end() - n);
+    auto *x = copy(input), *gate = copy(std::vector<float>(cap * f)), *up = copy(std::vector<float>(cap * f));
+    auto *g = copy(std::vector<float>(cap)), *out = copy(got), *old = copy(ref);
+    auto* q = copy(std::vector<uint8_t>(cap * n / 32 * 36));
+    K::NativeSharedWeights nw;
+    nw.gate_type = nw.up_type = nw.down_type = K::kNativeI8Row;
+    nw.gate_data = wg; nw.up_data = wu; nw.down_data = wd; nw.q8_1 = q;
+    cudaStream_t s;
+    check(cudaStreamCreate(&s), "stream");
+    bool ok = true;
+    K::native_quantize_q8_1(x, q, n, cap, s);
+    for (int i = 0; i < cap; ++i) {
+        const K::I8RowMat m[] = {{wg, gate + i * f, f}, {wu, up + i * f, f}};
+        K::native_i8row_mmvq_multi(m, 2, q + i * (n / 32) * 36, n, 1, s);
+        K::native_i8row_swiglu_down(gate + i * f, up + i * f, wd, old + i * n, f, n, 1, s);
+    }
+    check(cudaStreamSynchronize(s), "one-row reference");
+    std::vector<uint8_t> xq(cap * n / 32 * 36);
+    std::vector<float> gate_ref(f * cap), up_ref(f * cap), projection(f * cap);
+    check(cudaMemcpy(xq.data(), q, xq.size(), cudaMemcpyDeviceToHost), "input q8_1");
+    check(cudaMemcpy(gate_ref.data(), gate, cap * f * 4, cudaMemcpyDeviceToHost), "gate reference");
+    check(cudaMemcpy(up_ref.data(), up, cap * f * 4, cudaMemcpyDeviceToHost), "up reference");
+    ok &= i8row_check::compare("shared gate", w_gate.data(), xq.data(), gate_ref.data(), n, f, cap);
+    ok &= i8row_check::compare("shared up", w_up.data(), xq.data(), up_ref.data(), n, f, cap);
+    for (int t = cap; t > 0; --t) {
+        K::shared_expert_multi(t, x, nw, nullptr, gate, up, g, out, n, f, s);
+        check(cudaStreamSynchronize(s), "projection");
+        check(cudaMemcpy(projection.data(), gate, t * f * 4, cudaMemcpyDeviceToHost), "shared gate");
+        ok &= std::memcmp(projection.data(), gate_ref.data(), t * f * 4) == 0;
+        check(cudaMemcpy(projection.data(), up, t * f * 4, cudaMemcpyDeviceToHost), "shared up");
+        ok &= std::memcmp(projection.data(), up_ref.data(), t * f * 4) == 0;
+        check(cudaMemcpy(got.data(), out, t * n * 4, cudaMemcpyDeviceToHost), "shared output");
+        for (int i = 0; i < t * n; ++i) got[i] *= 2;
+        if (t == cap) {
+            std::vector<uint8_t> rows(t * f / 32 * 36);
+            check(cudaMemcpy(rows.data(), q, rows.size(), cudaMemcpyDeviceToHost), "q8_1");
+            check(cudaMemcpy(ref.data(), old, t * n * 4, cudaMemcpyDeviceToHost), "fused output");
+            ok &= i8row_check::compare("shared down", w.data(), rows.data(), got.data(), f, n, t);
+            ok &= std::memcmp(ref.data(), ref.data() + (t - 1) * n, n * 4) == 0;
+        }
+        ok &= std::memcmp(got.data(), ref.data(), t * n * 4) == 0;
+    }
+    std::printf("  shared int8 rows T=1..8 vs fused: %s\n", ok ? "bitwise equal" : "FAIL");
+    cudaStreamDestroy(s);
+    cudaFree(q); cudaFree(old); cudaFree(out); cudaFree(g); cudaFree(up); cudaFree(gate); cudaFree(x);
+    cudaFree(wd); cudaFree(wu); cudaFree(wg);
+    return ok;
 }
 
 }  // namespace
@@ -524,6 +594,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    bad += !check_i8row();
     std::printf("\nshared_expert: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("shared_expert_parity OK\n");
