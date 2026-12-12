@@ -3,6 +3,7 @@
     BASALT_BIN=bin/basalt python3 -m unittest tools.test_serve_launcher
 """
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -34,7 +35,7 @@ class ServeLauncher(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         argv = self.out.read_text().splitlines()
         self.assertEqual(argv[:2], ["-m", "serve.server"])
-        self.assertEqual(argv[2], "--engine-bin")
+        self.assertEqual(argv[2:4], ["--engine-bin", str(ENGINE)])
         return argv[4:]
 
     def test_option_values_pass_through(self):
@@ -46,6 +47,62 @@ class ServeLauncher(unittest.TestCase):
     def test_later_bare_word_is_not_a_model(self):
         self.assertEqual(self.served("--max-context", "4096", "--parallel", "4", "--config", "c.json"),
                          ["--max-context", "4096", "--parallel", "4", "--config", str(self.dir / "c.json")])
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "the kit needs bash")
+class SamplerKit(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "kit checkout"
+        for name in ("bin", "profiles", "kit"):
+            (self.root / name).mkdir(parents=True)
+        for file in ("rhyolite-serve.sh", "build.sh"):
+            shutil.copy(ROOT / "kit" / file, self.root / "kit")
+        self.env = {"PATH": f"{self.root}/bin:{os.environ['PATH']}", "JOBS": "1"}
+        (self.root / "m.basalt").touch()
+        (self.root / "profiles/qwen4-35b-a3b-rtx5060ti.prof").write_text("seed")
+        for file in ("basalt", "basalt-502", "basalt-protected", "cmake"):
+            stub = self.root / "bin" / file
+            stub.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@" >> argv\n')
+            stub.chmod(0o755)
+
+    def kit(self, script, *args, status=0):
+        out = self.root / "argv"
+        out.unlink(missing_ok=True)
+        r = subprocess.run(["bash", f"kit/{script}.sh", *args], cwd=self.root, env=self.env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, status, r.stderr)
+        return out.read_text().splitlines() if out.exists() else []
+
+    def test_build_and_serve_select_the_same_sampler(self):
+        for name, suffix in (("protected", "-protected"), ("502", "-502"), ("saved", "")):
+            with self.subTest(sampler=name):
+                args = ["--sampler", name] if suffix else []
+                build = self.kit("build", *args)
+                self.assertIn(f"-DRHYOLITE_SAMPLER={name}", build)
+                binary = self.root / "bin" / f"basalt{suffix}"
+                self.assertEqual((self.root / "bin" / f"rhyolite{suffix}").resolve(), binary)
+                launch = self.kit("rhyolite-serve", "--model", "m.basalt", *args)
+                self.assertEqual(launch[:3], [str(binary), "serve", "m.basalt"])
+                profile = self.root / "profiles" / f"learned{suffix}.prof"
+                self.assertEqual(launch[launch.index("--expert-profile-save") + 1], str(profile))
+                self.assertEqual(profile.read_text(), "seed")
+                profile.write_text(name)
+
+    def test_explicit_sampler_selects_its_binary_and_passes_options_through(self):
+        self.env["RHYOLITE_BIN"] = str(self.root / "bin/basalt-502")
+        launch = self.kit("rhyolite-serve", "--model", "m.basalt", "--sampler", "saved",
+                          "--profile", "my profile", "--alias", "local", "--", "--python", "/my python")
+        self.assertEqual(launch[0], str(self.root / "bin/basalt"))
+        self.assertEqual(launch[launch.index("--expert-profile-save") + 1], "my profile")
+        self.assertEqual(launch[-4:], ["--python", "/my python", "--alias", "local"])
+
+    def test_missing_experiment_never_runs_saved(self):
+        (self.root / "bin/basalt-502").unlink()
+        self.assertEqual(self.kit("rhyolite-serve", "--model", "m.basalt", "--sampler", "502", status=1), [])
+        for script in ("build", "rhyolite-serve"):
+            self.assertEqual(self.kit(script, "--sampler", "unknown", status=2), [])
 
 
 if __name__ == "__main__":

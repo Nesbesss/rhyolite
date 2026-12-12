@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Launch Rhyolite with validated 100% exact Qwen4-35B-A3B flags for RTX 50-series (Blackwell, sm_120).
+# Launch the saved sampler by default. Each experimental build has its own binary and learned profile.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${RHYOLITE_BIN:-$ROOT/bin/basalt}"
-[ -x "$BIN" ] || BIN="$ROOT/build/bin/basalt"
+BIN="${RHYOLITE_BIN:-}"
+SAMPLER=saved
 
 MODEL=""
-PROFILE="${RHYOLITE_PROFILE:-$ROOT/profiles/learned.prof}"
+PROFILE="${RHYOLITE_PROFILE:-}"
 SEED_PROFILE="$ROOT/profiles/qwen4-35b-a3b-rtx5060ti.prof"
 HOST="${RHYOLITE_HOST:-127.0.0.1}"
 PORT="${RHYOLITE_PORT:-8080}"
@@ -20,7 +20,6 @@ PLE_CACHE="${RHYOLITE_PLE_ROW_CACHE:-8388608}"  # 8M rows for IQ4_NL pack; use 4
 API_KEY_FILE="${RHYOLITE_API_KEY_FILE:-}"
 ALIAS=""
 VISION="${RHYOLITE_VISION:-dynamic}"
-EXTRA_ARGS=()
 
 # Default to physical_cores - 1 workers (+ 1 host driver thread = all physical cores).
 detect_phys_cores() {
@@ -40,7 +39,8 @@ Usage: $(basename "$0") --model PATH.basalt [options] [-- extra basalt args]
 
 Options:
   --model PATH            Path to compact Qwen4-35B-A3B NVFP4 .basalt pack (required)
-  --profile PATH          Expert tier profile path (default: $PROFILE)
+  --sampler NAME          saved (default), 502 or protected. The latter two change sampling.
+  --profile PATH          Expert tier profile path (default: separate learned profile per sampler)
   --host ADDR             Bind address (default: $HOST)
   --port PORT             HTTP port (default: $PORT)
   --max-context N         Max context window (default: $MAX_CTX)
@@ -60,6 +60,7 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) MODEL="$2"; shift 2 ;;
+    --sampler) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; SAMPLER="$2"; BIN=""; shift 2 ;;
     --profile) PROFILE="$2"; shift 2 ;;
     --host) HOST="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
@@ -73,15 +74,22 @@ while [ $# -gt 0 ]; do
     --api-key-file) API_KEY_FILE="$2"; shift 2 ;;
     --alias) ALIAS="$2"; shift 2 ;;
     --vision) VISION="$2"; shift 2 ;;
-    --) shift; EXTRA_ARGS+=("$@"); break ;;
+    --) shift; break ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
+case "$SAMPLER" in
+  saved) SUFFIX="" ;;
+  502|protected) SUFFIX="-$SAMPLER" ;;
+  *) echo "Unknown sampler $SAMPLER" >&2; usage >&2; exit 2 ;;
+esac
+BIN="${BIN:-$ROOT/bin/basalt$SUFFIX}"
+PROFILE="${PROFILE:-$ROOT/profiles/learned$SUFFIX.prof}"
 [ -n "$MODEL" ] || { echo "Error: --model is required." >&2; usage >&2; exit 2; }
 [ -f "$MODEL" ] || { echo "Error: model file not found: $MODEL" >&2; exit 1; }
-[ -x "$BIN" ] || { echo "Error: binary not found at $BIN (run kit/build.sh first)." >&2; exit 1; }
+[ -x "$BIN" ] || { echo "Missing $BIN. Run ./kit/build.sh --sampler $SAMPLER first." >&2; exit 1; }
 
 mkdir -p "$(dirname "$PROFILE")"
 if [ ! -f "$PROFILE" ] && [ -f "$SEED_PROFILE" ]; then
@@ -101,9 +109,9 @@ fi
 
 NET_FLAGS=(--host "$HOST" --port "$PORT")
 [ -n "$API_KEY_FILE" ] && NET_FLAGS+=(--api-key-file "$API_KEY_FILE")
-[ -n "$ALIAS" ] && EXTRA_ARGS+=(--alias "$ALIAS")
+[ -n "$ALIAS" ] && set -- "$@" --alias "$ALIAS"
 
-# 100% lossless exact verification flags (no --relaxed-drafting, --route-prior, or --route-tail-skip):
+# Shared engine settings. The binary supplies the sampler-specific draft temperature and threshold.
 EXP_FLAGS=(
   sat_boost=2
   head_pf=24
@@ -147,12 +155,12 @@ EXP_FLAGS=(
 )
 EXP_CSV="$(IFS=,; echo "${EXP_FLAGS[*]}")"
 
-NICE_PREFIX=()
+COMMAND=("$BIN" serve "$MODEL")
 if nice -n -10 true 2>/dev/null; then
-  NICE_PREFIX=(nice -n -10)
+  COMMAND=(nice -n -10 "${COMMAND[@]}")
 fi
 
-exec "${NICE_PREFIX[@]}" "$BIN" serve "$MODEL" \
+exec "${COMMAND[@]}" \
   "${NET_FLAGS[@]}" \
   --max-context "$MAX_CTX" \
   --prefill "$PREFILL" \
@@ -173,4 +181,4 @@ exec "${NICE_PREFIX[@]}" "$BIN" serve "$MODEL" \
   --prompt-cache-root 1024 \
   --expert-profile-save "$PROFILE" \
   "${RAM_FLAGS[@]}" \
-  "${EXTRA_ARGS[@]}"
+  "$@"
