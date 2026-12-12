@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -29,7 +30,85 @@ static uint32_t fbits(float f) {
     return u;
 }
 
+// Exercise partial grids, the 80-block row's partial warp, repeated scores, and the
+// transition between reading five and six high bits. Every nonzero column has scale one.
+static int check_cutoff(int N) {
+    namespace K = basalt::kernels;
+    constexpr int V = 2053, T = 8;
+    std::mt19937 rng(3901);
+    std::vector<int8_t> weights((size_t) N * V);
+    std::vector<float> x(T * N), sw(V), ref(T * V), got(T * V);
+    for (auto& v : weights) v = (int8_t) (rng() & 255);
+    for (int r = 0; r < V; ++r) {
+        sw[r] = r % 11 ? std::ldexp(1.f + (rng() % 128) * 0x1p-7f, (int) (rng() % 15) - 12) : 0.f;
+        if (r % 7 == 3) sw[r] = -sw[r];
+    }
+    for (int i = 0; i < N; ++i) {
+        x[N + i] = i == 313 ? 127.f : 0.f;
+        x[2 * N + i] = i % 2 ? 127.f : -127.f;
+        x[3 * N + i] = -127.f;
+        x[4 * N + i] = 127.f;
+        x[5 * N + i] = i % 13 ? float(int(rng() % 5) - 2) : 127.f;
+        x[6 * N + i] = int(rng() % 255) - 127;
+        x[7 * N + i] = int(rng() % 255) - 127;
+        for (int r = 0; r < 8; ++r) weights[r * N + i] = (int8_t) ((rng() & 0xf8) | r);
+        for (int r = 8; r < 16; ++r) weights[r * N + i] = (i & 7) == (r & 7) ? 127 : -128;
+    }
+    x[6 * N] = x[7 * N] = 127.f;
+    for (int t = 0; t < T; ++t) {
+        for (int r = 0; r < V; ++r) {
+            double dot = 0;
+            for (int i = 0; i < N; ++i) dot += (double) x[t * N + i] * weights[r * N + i];
+            ref[t * V + r] = (float) dot * sw[r];
+        }
+    }
+
+    uint8_t *head = nullptr, *scratch = nullptr;
+    float *dx = nullptr, *dy = nullptr;
+    int32_t* dk = nullptr;
+    ck(cudaMalloc(&head, K::i8p_plane_bytes(V, N)), "head");
+    ck(cudaMalloc(&scratch, K::i8p_vhead_scratch_bytes()), "scratch");
+    ck(cudaMemset(scratch, 0, K::i8p_vhead_scratch_bytes()), "zero");
+    ck(cudaMalloc(&dx, x.size() * sizeof(float)), "dx");
+    ck(cudaMalloc(&dy, got.size() * sizeof(float)), "dy");
+    ck(cudaMalloc(&dk, sizeof(int32_t)), "dk");
+    ck(cudaMemcpy(head, weights.data(), weights.size(), cudaMemcpyHostToDevice), "weights");
+    ck(cudaMemcpy(head + K::i8p_scales_offset(V, N), sw.data(), V * sizeof(float), cudaMemcpyHostToDevice), "scales");
+    ck(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "input");
+    if (!K::i8p_pack(head, N, V, nullptr)) return 1;
+    int tag = 0;
+    for (int n = 1; n <= T; ++n) {
+        K::w8a8_quantize(dx + (T - n) * N, &tag, N, n, nullptr);
+        for (int32_t keep : {0, 1, 2, 20, 21, 64}) {
+            ck(cudaMemcpy(dk, &keep, sizeof(keep), cudaMemcpyHostToDevice), "keep");
+            ck(cudaMemset(dy, 0xff, got.size() * sizeof(float)), "poison");
+            K::w8a8_head_vhead(head, N, V, &tag, n, dy, dk, scratch, nullptr);
+            ck(cudaMemcpy(got.data(), dy, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "scores");
+            for (int t = 0; t < n; ++t) {
+                const auto* expected = ref.data() + (T - n + t) * V;
+                std::vector<float> sorted(expected, expected + V);
+                const int k = keep ? keep - 1 : V - 1;
+                std::nth_element(sorted.begin(), sorted.begin() + k, sorted.end(), std::greater<float>());
+                const float cutoff = sorted[k];
+                for (int r = 0; r < V; ++r) {
+                    const float y = got[t * V + r], p = expected[r];
+                    if (p >= cutoff ? fbits(p) != fbits(y) : !(y >= p && y < cutoff)) {
+                        std::fprintf(stderr, "cutoff N=%d n=%d keep=%d t=%d row=%d want=%g got=%g cutoff=%g\n",
+                                     N, n, keep, t, r, p, y, cutoff);
+                        return 1;
+                    }
+                }
+            }
+            for (int i = n * V; i < T * V; ++i) if (!std::isnan(got[i])) return 1;
+        }
+    }
+    for (auto* p : {head, scratch, (uint8_t*) dx, (uint8_t*) dy, (uint8_t*) dk}) ck(cudaFree(p), "free");
+    std::printf("cutoff N=%d widths 1..8, ties, signed scales and output tails OK\n", N);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (check_cutoff(2048) || check_cutoff(2560)) return 1;
     const int N = 2048;
     const int V = argc > 1 ? std::atoi(argv[1]) : 248320;
     const int maxT = 8;
@@ -338,5 +417,48 @@ int main(int argc, char** argv) {
                 n_list, cols, tk_flat,
                 tk_hi6, tk_hi6 - tk_flat, 100.0 * (tk_hi6 - tk_flat) / tk_flat, t1_h, t16_h,
                 tk_full, tk_full - tk_flat, 100.0 * (tk_full - tk_flat) / tk_flat, t1_f, t16_f);
+
+    // Exercise both draft consumers of this layout, independently of the verification kernels.
+    // These exactly representable BF16 values have activation scale 1. The six-bit draft uses
+    // the midpoint of the four possible weight codes. Compare IDs and score bits on every rank.
+    const int rows = std::min(n_list, 2048);
+    std::iota(h_ids.begin(), h_ids.begin() + rows, 0);
+    std::reverse(h_ids.begin(), h_ids.begin() + rows);
+    for (int c = 0; c < cols; ++c) {
+        for (int k = 0; k < N; ++k)
+            h_bx[c * N + k] = __float2bfloat16(k == 0 ? 127.f : (float) ((int) (rng() % 255) - 127));
+    }
+    ck(cudaMemcpy(d_ids, h_ids.data(), rows * 4, cudaMemcpyHostToDevice), "draft rows");
+    ck(cudaMemcpy(d_bx, h_bx.data(), h_bx.size() * 2, cudaMemcpyHostToDevice), "draft input");
+    for (bool full : {false, true}) {
+        basalt::kernels::head_topk::run_i8p(d_bx, cols, cols, cols, d_head, full ? d_low : nullptr, d_sw, d_ids,
+                                            rows, d_lp, stride, d_tkscr, nullptr);
+        ck(cudaMemcpy(lp1.data(), d_lp, lp1.size() * 4, cudaMemcpyDeviceToHost), "draft scores");
+        for (int c = 0; c < cols; ++c) {
+            std::vector<int> order(rows);
+            std::iota(order.begin(), order.end(), 0);
+            std::vector<float> score(rows);
+            for (int r = 0; r < rows; ++r) {
+                double acc = 0;
+                for (int k = 0; k < N; ++k) {
+                    const int w = h_w[r * N + k];
+                    acc += (full ? (double) w : (w & ~3) + 1.5) * __bfloat162float(h_bx[c * N + k]);
+                }
+                score[r] = (float) acc * h_sw[r];
+            }
+            std::partial_sort(order.begin(), order.begin() + 16, order.end(), [&](int a, int b) {
+                return score[a] != score[b] ? score[a] > score[b] : a < b;
+            });
+            for (int j = 0; j < 16; ++j) {
+                const int p = c * stride + 2 + 2 * j, id = order[j];
+                if (fbits(lp1[p]) != (unsigned) id || fbits(lp1[p + 1]) != fbits(score[id])) {
+                    std::fprintf(stderr, "draft full=%d column=%d rank=%d expected %d:%g, got %u:%g\n",
+                                 full, c, j, id, score[id], fbits(lp1[p]), lp1[p + 1]);
+                    return 1;
+                }
+            }
+        }
+    }
+    std::printf("six-bit and full draft top-16 scores and IDs match the CPU reference\n");
     return 0;
 }

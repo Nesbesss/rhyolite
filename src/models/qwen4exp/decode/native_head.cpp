@@ -184,7 +184,7 @@ bool NativeHead::finish(std::string& err) {
     if (i8_ != nullptr && exp_flag("i8_vhead", 1) != 0 && basalt::kernels::i8p_supported(n_in_)) {
         if (basalt::kernels::i8p_pack(i8_, n_in_, n_out_, nullptr)) {
             i8_planes_ = true;
-            basalt::log::info("basalt head", "head_i8 packed into exact hi6+lo2 split planes (%.1f MiB hi6, %.1f MiB low, +%.2f MiB res_l2)",
+            basalt::log::info("basalt head", "head_i8 packed into exact hi6+lo2 split planes (%.1f MiB hi6, %.1f MiB low, +%.2f MiB bounds)",
                               (double) basalt::kernels::i8p_low_offset(n_out_, n_in_) / 1048576.0,
                               (double) ((size_t) n_out_ * (size_t) (n_in_ / 4)) / 1048576.0,
                               (double) ((size_t) n_out_ * 4u) / 1048576.0);
