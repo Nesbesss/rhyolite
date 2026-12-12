@@ -247,6 +247,69 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_x2048_kernel(const float
     }
 }
 
+// The contiguous 2048-wide pair fits four weight pairs per thread. Stage them before pdl_wait, and
+// give each (row, token) its own eight lanes to finish the second butterfly over the warp partials.
+// x comes from the previous launch and must stay below pdl_wait.
+template <int R, int NT>
+__device__ __forceinline__ void mmvf_pair_tile(int block, const float* x, const uint16_t* __restrict__ w0,
+                                                float* __restrict__ y0, const uint16_t* __restrict__ w1,
+                                                float* __restrict__ y1, int n_tok) {
+    constexpr int P = R * NT, N = 2048;
+    static_assert(P >= 4 && P <= 32 && (P & (P - 1)) == 0);
+    const int t = threadIdx.x, row = block * R;
+    uint32_t weights[R][4];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int g = row + r;
+        const auto* base = reinterpret_cast<const uint32_t*>(g < 256 ? w0 + g * N : w1);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) weights[r][i] = base[t + i * 256];
+    }
+    pdl_wait();
+    float acc[P]{};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 in[NT];
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+            in[j] = reinterpret_cast<const float2*>(x)[min(j, n_tok - 1) * (N / 2) + t + i * 256];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint32_t w = weights[r][i];
+            const float a = f32_from_bf16((uint16_t) w), b = f32_from_bf16((uint16_t) (w >> 16));
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                float& sum = acc[r * NT + j];
+                sum = __fmaf_rn(a, in[j].x, sum);
+                sum = __fmaf_rn(b, in[j].y, sum);
+            }
+        }
+    }
+    const int lane = t & 31;
+    const float sum = mmvf_reduce_scatter<P>(acc, lane);
+    __shared__ float part[8 * P];
+    constexpr int step = 32 / P;
+    if (lane % step == 0) part[lane / step * 8 + t / 32] = sum;
+    __syncthreads();
+    if (t < P * 8) {
+        // The reference pads warps 8..31 with zero, then adds at distances 16, 8, 4, 2 and 1.
+        const int i = t / 8, k = i % NT, g = row + i / NT;
+        float z = __fadd_rn(part[t], 0.f);
+#pragma unroll
+        for (int off = 4; off > 0; off /= 2) z += __shfl_xor_sync(0xffffffffu, z, off, 8);
+        if (t % 8 == 0 && k < n_tok) {
+            if (g < 256) y0[k * 256 + g] = z;
+            else if (g == 256) y1[k] = z;
+        }
+    }
+}
+
+template <int R, int NT>
+__global__ __launch_bounds__(256) void bf16_f32_mmvf_pair_2048(const float* x, const uint16_t* w0, float* y0,
+                                                              const uint16_t* w1, float* y1, int n_tok) {
+    mmvf_pair_tile<R, NT>(blockIdx.x, x, w0, y0, w1, y1, n_tok);
+}
+
 // bf16_f32_mmvf_multi_kernel over two matrices of the same input width as one: rows [0, n0) are w0's into y0, rows
 // [n0, n0 + n1) w1's into y1, R rows a block.  Each (row, token) keeps the single-row kernel's order exactly, so every
 // output is bit-identical to its own bf16_f32_mmvf_kernel launch.
@@ -442,6 +505,18 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
         (reinterpret_cast<uintptr_t>(w0) & 3u) != 0 || (reinterpret_cast<uintptr_t>(w1) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_pair: even n_in/ldx, aligned pointers, rows in both");
     const cudaStream_t st = (cudaStream_t) stream;
+    if (n_in == 2048 && ldx == 2048 && n0 == 256 && ldy0 == 256 && n1 == 1 && ldy1 == 1 && n_tok <= 8) {
+        const auto run = [&]<int R, int NT>() {
+            launch_pdl(bf16_f32_mmvf_pair_2048<R, NT>, dim3(256 / R + 1), dim3(256), 0, st, x, w0, y0, w1, y1, n_tok);
+        };
+        if (n_tok <= 2) run.template operator()<2, 2>();
+        else if (n_tok <= 4) run.template operator()<2, 4>();
+        else run.template operator()<4, 8>();
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_pair launch: ") + cudaGetErrorString(result));
+        return;
+    }
     const int n_out = (int) (n0 + n1);
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
     // one tile: as few rows a block as keep the launch to one wave; wider windows: the multi kernel's choice
