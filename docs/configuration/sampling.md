@@ -35,6 +35,13 @@ budget at the level it names (up to 2048 low, up to 8192 medium, else high; Deep
 `reasoning-effort` (unset: the template's default). For the token
 cap, `reasoning_budget_tokens` wins over `thinking_budget_tokens`, then `reasoning_budget`, then `thinking.budget_tokens`.
 
+On supported templates, `--reasoning-history current` includes the assistant's reasoning since the last user request.
+Tool results continue that request, so the model can still see its reasoning between tool calls. Earlier user messages,
+visible replies, tool calls and results stay in the prompt. `--reasoning-history all` includes older reasoning as well.
+Neither mode edits the client's transcript. An explicit boolean `chat_template_kwargs.preserve_reasoning` on a
+Chat Completions or Messages request takes precedence over the server setting. The 502 kit launcher selects
+`current`. Direct server launches follow the template default unless configured.
+
 ## Prompt progress
 
 A streamed Chat Completions request with `return_progress: true` (llama.cpp's field) gets `prompt_progress` on the chunks sent
