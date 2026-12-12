@@ -72,14 +72,6 @@ function spark(a, max) {
   return `<div class="spark"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${baseLine}`
     + segs.map(p => area(p, "rgba(154,164,173,.08)") + poly(p, `stroke="var(--fg-2)" stroke-width="1.4"`)).join("") + `</svg></div>`;
 }
-// a hero chart: one 60 s line with its fill, and the top of the axis as the only tick
-// `shown`: the number above the chart, so an idle chart's axis is not smaller than its headline
-function miniChart(a, color, fill, shown) {
-  const max = nice(Math.max(40, num(shown) ? shown : 0, ...a.filter(num)));
-  const y = v => 100 - 3 - Math.min(v, max) / max * 90;
-  return `<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${baseLine}`
-    + lines(a, y).map(p => area(p, fill) + poly(p, `stroke="${color}" stroke-width="1.6"`)).join("") + `</svg><span class="tk">${tick(max)}</span>`;
-}
 
 /* ---- top bar ---- */
 function setState(s, label) { $("#state").dataset.s = s; text($("#state"), label); }
@@ -114,15 +106,6 @@ function drawTotals(t) {
   $("#totals").onclick = () => openPricing();
 }
 
-/* ---- the heat scale: 0..400 tok/s and up; only the colour of the live decode and prefill numbers uses it ---- */
-const HEAT = [[0, [42, 51, 60]], [.30, [90, 42, 30]], [.48, [184, 64, 26]], [.64, [242, 102, 43]], [.82, [255, 181, 71]], [1, [255, 241, 214]]];
-function heatAt(t) {
-  t = clamp(t, 0, 1);
-  const i = HEAT.findIndex(s => s[0] >= t), b = HEAT[Math.max(1, i)], a = HEAT[Math.max(0, i - 1)];
-  const f = b[0] === a[0] ? 0 : (t - a[0]) / (b[0] - a[0]);
-  return `rgb(${a[1].map((c, k) => Math.round(c + (b[1][k] - c) * f)).join(",")})`;
-}
-const heatTop = (best, v) => Math.max(400, Math.ceil((Math.max(best || 0, v || 0) * 1.1) / 100) * 100);
 
 /* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; the headline, the best and
    its fallback all use that rule ---- */
@@ -137,40 +120,139 @@ function bestRead(best, reqs) {
   return top ? { tok_s: readRate(top), id: top.id, read_tokens: readOf(top), time: top.time, recent: true } : null;
 }
 
-/* ---- Speed: each figure is a number and one 60 s chart. Best, the cache, the last prompt and the prefix hit are in the number's
-   tooltip and in Requests; the per-slot lines are in Slots ---- */
+/* Decode uses the server's rolling two-second measurement. History is sampled once per second.
+   A completed reply is never shown as the current rate. */
+let span = 60, selectedSample = null, focusMode = false;
+const speed = v => num(v) ? `${fmt(v, 1)}<small>tok/s</small>` : "–";
+function rateSummary(live, reqs, totals, best) {
+  const running = live.state === "generating";
+  const current = running && num(live.tok_s) ? live.tok_s : ["idle", "reading", "asleep"].includes(live.state) ? 0 : null;
+  const last = reqs.find(r => num(r.decode_tok_s));
+  const read = reqs.find(realRead);
+  const reading = live.state === "reading" && live.prefill_tok_s_mean > 0;
+  return { current, last: last?.decode_tok_s, best: best.decode?.tok_s,
+    avg: totals.decode_ms > 0 && num(totals.written) ? totals.written * 1000 / totals.decode_ms : null,
+    reading, pre: reading ? live.prefill_tok_s_mean : read ? readRate(read) : null };
+}
+function drawTrace(history, current) {
+  const samples = tail(history).slice(-span);
+  if (num(current)) samples[samples.length - 1] = current;
+  const peak = Math.max(0, ...samples.filter(num));
+  const step = peak > 1800 ? 500 : peak > 500 ? 100 : peak > 100 ? 50 : 10;
+  const limit = Math.max(step * 3, Math.ceil(peak * 1.08 / (3 * step)) * 3 * step);
+  const y = v => 100 - 100 * clamp(v / limit, 0, 1);
+  const ticks = [0, 1, 2, 3];
+  html($("#grid"), ticks.map(i => `<i style="top:${i * 100 / 3}%"><span>${tick(limit * (3 - i) / 3)}</span></i>`).join(""));
+  html($("#axis"), ticks.map(i => `<span>${i === 3 ? "Now" : "-" + (3 - i) * span / 3 + "s"}</span>`).join(""));
+  const chart = $("#dec-chart");
+  chart.setAttribute("aria-label", `Decode rate, last ${span} seconds. ${num(current) ? fmt(current, 1) + " tokens per second" : "Unavailable"}. Use arrow keys to inspect samples.`);
+  chart.classList.toggle("quiet", !peak);
+  const path = lines(samples, y, 1000).map(p => area(p, "url(#wash)") +
+    poly(p, 'stroke="var(--trace)" stroke-width="2.3" stroke-linecap="round"')).join("");
+  const dot = num(current) ? `<i class="tip" style="top:${y(current)}%"></i>` : "";
+  html($("#curve"), `<svg aria-hidden="true" viewBox="0 0 1000 100" preserveAspectRatio="none">
+    <defs><linearGradient id="wash" x1="0" x2="0" y1="0" y2="1">
+      <stop stop-color="var(--trace)" stop-opacity=".33"/><stop offset="1" stop-color="var(--trace)" stop-opacity=".015"/>
+    </linearGradient></defs>${path}</svg>${dot}`);
+  chart.samples = samples;
+  inspectSample(selectedSample);
+}
+function inspectSample(i) {
+  const chart = $("#dec-chart"), el = $("#cursor");
+  selectedSample = i;
+  el.hidden = i == null || !num(chart.samples?.[i]);
+  if (el.hidden) return;
+  const ago = span - 1 - i;
+  el.style.left = `${100 * i / (span - 1)}%`;
+  el.dataset.side = i >= span / 2 ? "left" : "right";
+  text(el.firstElementChild, `${ago ? "-" + ago + "s" : "Now"}  ·  ${fmt(chart.samples[i], 1)} tok/s`);
+}
+$("#dec-chart").addEventListener("pointermove", e => {
+  const rect = e.currentTarget.getBoundingClientRect();
+  inspectSample(Math.round(clamp((e.clientX - rect.left) / rect.width, 0, 1) * (span - 1)));
+});
+for (const event of ["pointerleave", "pointercancel", "blur"]) $("#dec-chart").addEventListener(event, () => inspectSample(null));
+$("#dec-chart").addEventListener("keydown", e => {
+  if (e.key === "Escape") return inspectSample(null);
+  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+  e.preventDefault();
+  const next = (selectedSample ?? span - 1) + (e.key === "ArrowLeft" ? -1 : 1);
+  inspectSample(e.key === "Home" ? 0 : e.key === "End" ? span - 1 : clamp(next, 0, span - 1));
+});
+$("#ranges").addEventListener("click", e => {
+  const button = e.target.closest("button[data-span]");
+  if (!button) return;
+  span = Number(button.dataset.span);
+  selectedSample = null;
+  $("#ranges").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b === button)));
+  if (M) draw();
+});
+function toggleFocus() {
+  focusMode = !focusMode;
+  document.body.classList.toggle("focus-mode", focusMode);
+  const button = $("#focus-mode");
+  button.setAttribute("aria-pressed", String(focusMode));
+  button.title = focusMode ? "Exit focus mode (Esc)" : "Focus mode (F)";
+  button.setAttribute("aria-label", button.title);
+  button.focus({ preventScroll: true });
+  window.scrollTo(0, 0);
+}
+$("#focus-mode").addEventListener("click", toggleFocus);
+document.addEventListener("keydown", e => {
+  if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || e.target.closest("input, textarea, dialog, .ms")) return;
+  if (e.key.toLowerCase() === "f" || (e.key === "Escape" && focusMode)) {
+    inspectSample(null);
+    toggleFocus();
+  }
+});
+function fillMeter(id, used, max) {
+  const meter = $(id), fraction = num(used) && max > 0 ? clamp(used / max, 0, 1) : null;
+  $(id + " i").style.width = `${(fraction || 0) * 100}%`;
+  meter.title = num(fraction) ? `${fmt(fraction * 100, 1)}% used` : "Unavailable";
+}
 function drawHero(live, hist, reqs, best, slots, total) {
-  const generating = live.state === "generating", reading = live.state === "reading";
-  // the live rate while generating, else the newest finished request's that has one
-  const r = reqs[0], rd = reqs.find(x => num(x.decode_tok_s)), last = rd ? rd.decode_tok_s : null;
-  const liveDec = generating && num(live.tok_s), dec = liveDec ? live.tok_s : last;
-  html($("#dec-k"), `Decode${!liveDec && last != null ? `<span>last request</span>` : total > 1 && liveDec ? `<span>all slots</span>` : ""}`);
-  html($("#dec-v"), num(dec) ? `${dec.toFixed(1)}<small>tok/s</small>` : "-");
-  $("#dec-v").classList.toggle("idle", !liveDec);
-  $("#dec-v").style.color = liveDec ? heatAt(Math.max(.56, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
-  html($("#dec-chart"), miniChart(tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec));
-  const bd = best.decode, bp = bestRead(best, reqs), conv = M.conversation;
-  const act = slots.filter(x => x.is_processing).length;
-  text($("#dec-sub"), total > 1 ? `${total} slots · ${act ? `${act} busy` : "idle"}` : act ? "1 slot · busy" : "1 slot · idle");
-  $("#dec-v").title = [bd ? `Best ${fmt(bd.tok_s, 1)} tok/s (${bd.id}, ${fmt(bd.output_tokens)} tokens, ${clock(bd.time * 1000)})` : "",
-    cached(conv, live) ? `${conv.parked} chat${conv.parked === 1 ? "" : "s"} cached · ${gib(conv.bytes)} GiB` : ""].filter(Boolean).join("\n");
-
-  // the live read rate while reading, else the newest finished request's that really read its prompt (a follow-up that read a
-  // few tokens past its cache has no meaningful rate)
-  const rp = reqs.find(realRead), lastPre = rp ? readRate(rp) : null;
-  const livePre = reading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
-  const pre = livePre ? live.prefill_tok_s_mean : lastPre;
-  html($("#pre-k"), `Prefill${!livePre && lastPre != null ? `<span>${rp === reqs[0] ? "last request" : "last read"}</span>` : ""}`);
-  html($("#pre-v"), num(pre) ? `${fmt(pre)}<small>tok/s</small>` : "-");
-  $("#pre-v").classList.toggle("idle", !livePre);
-  $("#pre-v").style.color = livePre ? heatAt(Math.max(.56, clamp(pre / heatTop(bp && bp.tok_s, pre), 0, 1))) : "";
-  const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
-  html($("#pre-chart"), miniChart(pa, livePre ? "var(--accent)" : "var(--fg-2)", "rgba(154,164,173,.08)", pre));
-  const lp = r && num(r.prompt_tokens) ? `${fmt(r.prompt_tokens)} tok${num(r.prompt_ms) ? ` in ${(r.prompt_ms / 1000).toFixed(2)} s` : ""}` : "";
-  const hit = r && r.prompt_tokens > 0 && num(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null;
-  text($("#pre-sub"), lp ? `last prompt ${lp}${hit != null ? ` · ${hit}% cached` : ""}` : "");
-  $("#pre-v").title = [lp ? `Last prompt ${lp}` : "", hit != null ? `Prefix cache hit ${hit}%` : "",
-    bp ? `Best ${fmt(bp.tok_s)} tok/s (${bp.id}, ${fmt(bp.read_tokens)} tokens read)` : ""].filter(Boolean).join("\n");
+  const eng = M.engine || {}, summary = rateSummary(live, reqs, M.totals || {}, best);
+  const liveDec = live.state === "generating" && num(summary.current);
+  const reading = live.state === "reading", busy = liveDec || reading;
+  const badge = $("#live-badge");
+  badge.dataset.on = liveDec ? "yes" : "no";
+  text(badge, liveDec ? "Live" : reading ? "Prefill" : live.state === "idle" ? "Idle" : $("#state").textContent);
+  badge.title = total > 1 ? "Two-second rate across active slots" : "Two-second rolling decode rate";
+  const number = $("#dec-v");
+  text(number, num(summary.current) ? fmt(summary.current, 1) : "–");
+  number.dataset.length = String(number.textContent.length);
+  number.classList.toggle("idle", !liveDec);
+  drawTrace(hist.tok_s, summary.current);
+  html($("#last-v"), speed(summary.last));
+  html($("#avg-v"), speed(summary.avg));
+  html($("#peak-v"), speed(summary.best));
+  const bestReply = best.decode;
+  $("#record").title = bestReply ? `${bestReply.id} · ${fmt(bestReply.output_tokens)} output tokens · ${clock(bestReply.time * 1000)}` : "Waiting for a qualifying reply";
+  text($("#pre-k"), summary.reading ? "Prefill" : "Last prefill");
+  html($("#pre-v"), num(summary.pre) ? `${fmt(summary.pre)}<small>tok/s</small>` : "–");
+  const quant = $("#quant");
+  text(quant, eng.quant || "");
+  quant.hidden = !eng.quant;
+  const last = reqs[0], s = slots.find(r => r.is_processing) || slots[0], ctx = s?.n_ctx || eng.max_context;
+  const prompt = busy ? live.prompt_tokens : last?.prompt_tokens;
+  const generated = busy ? live.generated : last?.output_tokens;
+  text($("#request-title"), busy ? (live.slots?.active > 1 ? "Active requests" : "Current request") : last ? "Last request" : "Request");
+  const elapsed = busy ? live.elapsed_s : last?.duration_s;
+  text($("#elapsed"), num(elapsed) ? `${fmt(elapsed, 1)} s` : "");
+  text($("#prompt-v"), num(prompt) ? fmt(prompt) : "–");
+  text($("#output-v"), num(generated) ? fmt(generated) : "–");
+  const used = s?.ctx_used ?? (num(prompt) ? prompt + (generated || 0) : null);
+  text($("#ctx-v"), ctx && num(used) ? `${kc(used)} / ${kc(ctx)} · ${pctOf(used, ctx)}%` : "–");
+  $("#ctx-v").title = ctx && num(used) ? `Slot ${(s?.id ?? 0) + 1} · ${fmt(used)} of ${fmt(ctx)} tokens` : "";
+  fillMeter("#ctx-meter", used, ctx);
+  const gpu = M.hardware?.gpus?.[0] || {};
+  const name = M.hardware_static?.gpus?.find(g => g.index === gpu.index)?.name;
+  text($("#gpu-name"), shortGpu(name) || "GPU");
+  text($("#gpu-index"), num(gpu.index) ? `GPU ${gpu.index}` : "");
+  for (const [id, v, unit] of [["#util-v", gpu.util, "%"], ["#temp-v", gpu.temp, "°C"], ["#power-v", gpu.power, "W"]])
+    html($(id), num(v) ? `${fmt(v)}<small>${unit}</small>` : "–");
+  text($("#vram-v"), gpu.mem_total && num(gpu.mem_used) ? `${gib(gpu.mem_used)} / ${gib(gpu.mem_total)} GiB` : "–");
+  fillMeter("#vram-meter", gpu.mem_used, gpu.mem_total);
 }
 
 /* ---- the expert map. Its cells fill the column. Without a per-expert map from the server (PENDING) it is the last request's lookup
@@ -279,19 +361,19 @@ function drawWeights(eng) {
 }
 
 /* ---- tabs: Requests | Slots | Hardware | Logs (keys 1-4 and L; #tab=req|slots|hw|logs opens one) ---- */
-const TABS = ["req", "slots", "hw", "logs"];
+const TABS = ["req", "slots", "hw", "logs", "stats"];
 const fromHash = (/tab=(\w+)/.exec(location.hash) || [])[1];
 let tab = (t => TABS.includes(t) ? t : "req")(fromHash || storeGet("basalt.tab3"));
 function setTab(t) {
   if (!TABS.includes(t)) return;
   tab = t; storeSet("basalt.tab3", tab);
-  draw(); drawPanes();
+  drawPanes(); draw();
 }
 $("#tabs").addEventListener("click", e => { const b = e.target.closest("button[data-t]"); if (b) setTab(b.dataset.t); });
 document.addEventListener("keydown", e => {
   if (e.target.closest("input, textarea, .ms") || e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.toLowerCase();
-  if (k >= "1" && k <= "4") setTab(TABS[+k - 1]);
+  if (k >= "1" && k <= "5") setTab(TABS[+k - 1]);
   else if (k === "l") setTab("logs");
 });
 $("#ticker").addEventListener("click", () => setTab("logs"));
@@ -301,8 +383,9 @@ function drawTabs(live, reqs, slots, total, G) {
   const T = [["req", "Requests", n ? `${n} queued` : reqs.length ? String(reqs.length) : "", n ? "hot" : ""],
     ["slots", "Slots", active ? (total > 1 ? `${active} of ${total}` : "1 active") : total > 1 ? "" : "1 slot", active ? "hot" : ""],
     ["hw", "Hardware", G.length ? `${G.length} GPU${G.length === 1 ? "" : "s"}` : "", ""],
+    ["stats", "Session", "", ""],
     ["logs", "Logs", warnCount ? `${warnCount} warn` : logCount ? fmt(logCount) : "", warnCount ? "warn" : ""]];
-  html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
+  html($("#tabs"), T.map(t => `<button type="button" role="tab" aria-controls="p-${t[0]}" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
     + `<span>${t[1]}</span>${t[2] ? `<em class="${t[3]}">${t[2]}</em>` : ""}</button>`).join(""));
   $("#tabs").lastElementChild.title = `${fmt(logCount)} lines${warnCount ? `, ${warnCount} warning${warnCount === 1 ? "" : "s"}` : ""}`;
 }
@@ -463,23 +546,39 @@ function drawSlots(all, allSeries, reqs, total) {
   html($("#p-slots"), `<div class="scards n${n}">${slots.map(s => slotCard(s, series[s.id], reqs, max, size, want)).join("")}</div>`);
 }
 
-/* ---- Requests: queue and history | tokens per request | last and best, cache | totals ---- */
+/* Activity shows timings only. The separate inspector is the explicit path to request contents. */
 function requestsPane(live, reqs, multi) {
-  const rows = [];
-  if (!multi && (live.state === "reading" || live.state === "generating"))
-    rows.push({ t: Date.now() / 1000 - (live.elapsed_s || 0), id: "Running", path: "", out: live.generated, tps: live.tok_s, dur: live.elapsed_s, live: true });
-  reqs.forEach(r => rows.push({ t: r.time, id: r.id, slot: r.slot, path: r.path, out: r.output_tokens, tps: r.decode_tok_s, dur: r.duration_s, finish: r.finish }));
-  if (!rows.length) return `<div class="qnone">No requests yet</div>`;
-  return `<table><thead><tr><th>Time</th><th>ID</th>${multi ? "<th>Slot</th>" : ""}<th>Endpoint</th><th class="r">Output</th><th class="r">Rate</th><th class="r">Duration</th></tr></thead><tbody>`
+  const running = (M.slots || []).filter(s => s.is_processing);
+  const rows = running.map(s => ({ current: true, slot: s.id, path: s.path, api: s.api,
+    time: s.started || Date.now() / 1000 - (live.elapsed_s || 0), prompt_tokens: s.prompt_tokens,
+    output_tokens: s.generated, decode_tok_s: s.state === "prefill" ? null : s.tok_s,
+    ttft_s: s.ttft_s, duration_s: s.started ? Math.max(0, Date.now() / 1000 - s.started) : live.elapsed_s,
+    finish: s.state === "prefill" ? "Reading" : "Decoding" }));
+  if (!running.length && (live.state === "reading" || live.state === "generating"))
+    rows.push({ current: true, time: Date.now() / 1000 - (live.elapsed_s || 0), prompt_tokens: live.prompt_tokens,
+      output_tokens: live.generated, decode_tok_s: live.tok_s, duration_s: live.elapsed_s, finish: live.state === "reading" ? "Reading" : "Decoding" });
+  rows.push(...reqs);
+  if (!rows.length) return '<div class="qnone">Waiting for the first request</div>';
+  const max = Math.max(1, ...rows.map(r => r.decode_tok_s).filter(num));
+  return `<table class="activity"><thead><tr><th>Time</th><th class="route">Endpoint</th>${multi ? "<th>Slot</th>" : ""}
+    <th>Status</th><th class="r prompt">Prompt</th><th class="r">Output</th><th class="r ttft" title="Time to first token">TTFT</th>
+    <th class="r duration">Duration</th><th class="r">Decode <span>tok/s</span></th></tr></thead><tbody>`
     + rows.map(r => {
-      // a request that did not simply stop is marked on its id, with the reason
-      const odd = r.finish && r.finish !== "stop" ? (r.finish === "error" ? "err" : "warn") : "";
-      return `<tr${r.live ? ` class="live"` : ""}><td>${clock(r.t * 1000)}</td><td class="${odd}">${esc(r.id)}${odd ? ` · ${esc(r.finish)}` : ""}</td>`
-        + (multi ? `<td class="dim">${num(r.slot) ? `s${r.slot + 1}` : "-"}</td>` : "")
-        + `<td>${r.live ? "-" : esc(ep(r.path))}</td><td class="r">${num(r.out) ? fmt(r.out) : "-"}</td><td class="r">${num(r.tps) ? r.tps.toFixed(1) : "-"}</td>`
-        + `<td class="r">${num(r.dur) ? `${r.dur.toFixed(1)} s` : "-"}</td></tr>`;
-    }).join("") + `</tbody></table>`;
+      const rate = r.decode_tok_s, first = r.ttft_s;
+      const duration = num(r.duration_s) ? `${fmt(r.duration_s, 1)} s` : "–";
+      const label = r.finish === "stop" ? "Done" : r.finish === "length" ? "Limit" : r.finish || "Done";
+      const status = r.current ? "running" : r.finish === "stop" || !r.finish ? "done" : r.finish === "error" ? "err" : "warn";
+      const path = r.path || API[r.api] || r.api || "–";
+      return `<tr class="${status}" title="${esc(r.id || "In progress")}">
+        <td>${num(r.time) ? clock(r.time * 1000) : "–"}</td><td class="route">${esc(path)}</td>
+        ${multi ? `<td>${num(r.slot) ? r.slot + 1 : "–"}</td>` : ""}
+        <td><span class="finish">${esc(label)}</span></td><td class="r prompt">${fmt(r.prompt_tokens)}</td>
+        <td class="r">${fmt(r.output_tokens)}</td><td class="r ttft">${num(first) ? first < 1 ? fmt(first * 1000) + " ms" : fmt(first, 1) + " s" : "–"}</td>
+        <td class="r duration">${duration}</td><td class="r"><div class="rate-bar">${bar(num(rate) ? rate / max : 0)}
+        <b>${num(rate) ? fmt(rate, 1) : "–"}</b></div></td></tr>`;
+    }).join("") + "</tbody></table>";
 }
+
 const mss = s => `${Math.floor(s / 60)}:${p2(Math.floor(s % 60))}`;
 function queuePane(live) {
   const q = live.queue || [], n = live.queued || 0;
@@ -539,9 +638,15 @@ function sessionList(t) {
       + kv("Uptime", uptime()) : kv("Requests served", "-")) + `</dl>`;
 }
 function drawReq(live, reqs, total) {
-  html($("#p-req"), `<div class="rq"><div class="rq-main"><h3>Queue</h3>${queuePane(live)}<h3>Recent requests</h3>${requestsPane(live, reqs, total > 1)}</div>`
-    + `<div class="rq-side chart">${ctxHistory(reqs)}</div><div class="rq-side fixed">${lastList(reqs, M.best || {})}${cacheList(M.conversation, live)}</div>`
-    + `<div class="rq-side fixed">${sessionList(M.totals)}</div></div>`);
+  const queue = live.queued || live.queue?.length ? `<div class="waiting">${queuePane(live)}</div>` : "";
+  html($("#p-req"), queue + requestsPane(live, reqs, total > 1));
+}
+function drawStats(live, reqs, eng, none) {
+  $(".exp").hidden = none;
+  if (!none) drawExperts(eng, reqs[0], Math.max(0, (M.hardware?.gpus || []).length - 1));
+  html($("#token-chart"), ctxHistory(reqs));
+  html($("#cache-detail"), lastList(reqs, M.best || {}) + cacheList(M.conversation, live));
+  html($("#session-detail"), sessionList(M.totals));
 }
 
 /* ---- Hardware: 1-2 cards get the rich columns, 3-4 the compact ones, 5+ a table; the System column at the right ---- */
@@ -642,7 +747,7 @@ function drawHw(hw, st, hist, eng) {
     + cells([R ? ["Page cache", `${gib(R.page_cache)} <span class="u">GiB</span>`] : null,
       when(bw, ["RAM bandwidth", `${bw} <span class="u">GB/s</span>`]), held ? ["Experts in VRAM", held, "Experts held in VRAM slots"] : null, ["Uptime", uptime()],
       ["Driver", st.driver ? `${esc(st.driver)} <span class="u">CUDA ${esc(st.cuda || "-")}</span>` : "-"],
-      eng.version ? ["Basalt", `${esc(eng.version)}${commit ? ` <span class="u">${esc(commit)}</span>` : ""}`] : null]);
+      eng.version ? ["Rhyolite", `${esc(eng.version)}${commit ? ` <span class="u">${esc(commit)}</span>` : ""}`] : null]);
   html($("#p-hw"), `<div class="hw"><div class="hw-g">${gpus}</div><div class="hw-s">${sys}</div></div>`);
 }
 
@@ -745,69 +850,6 @@ function drawUnload(models, live) {
 }
 $("#unload").addEventListener("click", e => control("v1/unload", e.currentTarget.dataset.v));
 
-/* ---- the no-model screen saver: a field of basalt column tops seen from above, on its own. A soft band of light crosses it every ~40 s,
-   and now and then one column flares ember and cools back to stone over ~9 s. The mark's seven columns sit at the centre, its
-   middle one ember. Canvas at 8 frames a second, skipped while the tab is hidden and stopped when a model loads;
-   prefers-reduced-motion draws one still frame. ---- */
-const SS = { on: false, timer: 0, cells: [], hot: [], mark: [], W: 0, H: 0, R: 19, t0: 0 };
-const STONE = [[26, 32, 37], [34, 42, 49], [40, 49, 58], [44, 53, 62], [31, 38, 44]];
-const mix = (a, b, f) => a.map((x, k) => Math.round(x + (b[k] - x) * f));
-function saverLayout() {
-  const c = $("#ss"), r = c.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1);
-  SS.W = r.width; SS.H = r.height; c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr);
-  c.getContext("2d").setTransform(dpr, 0, 0, dpr, 0, 0);
-  const R = SS.R, w = R * Math.sqrt(3), sy = R * 1.5;
-  SS.cells = [];
-  for (let y = 0, row = 0; y < SS.H + R; y += sy, row++)
-    for (let x = row % 2 ? w / 2 : 0; x < SS.W + w; x += w) SS.cells.push({ x, y, base: STONE[(row * 7 + Math.round(x / w) * 13) % STONE.length] });
-  if (!SS.cells.length) return;
-  // the mark: the cell nearest the centre and its six neighbours
-  const near = (px, py) => SS.cells.reduce((b, c, i) => Math.hypot(c.x - px, c.y - py) < Math.hypot(SS.cells[b].x - px, SS.cells[b].y - py) ? i : b, 0);
-  const m = SS.cells[near(SS.W / 2, SS.H * .44)];
-  SS.mark = [near(m.x, m.y)].concat([0, 1, 2, 3, 4, 5].map(k => near(m.x + Math.cos(Math.PI / 3 * k) * w, m.y + Math.sin(Math.PI / 3 * k) * w)));
-}
-function hexPath(g, x, y, R) {
-  g.beginPath();
-  for (let k = 0; k < 6; k++) { const a = Math.PI / 3 * k - Math.PI / 2, px = x + Math.cos(a) * (R - 1.2), py = y + Math.sin(a) * (R - 1.2); k ? g.lineTo(px, py) : g.moveTo(px, py); }
-  g.closePath();
-}
-function saverFrame(still) {
-  const g = $("#ss").getContext("2d"), t = (performance.now() - SS.t0) / 1000;
-  g.clearRect(0, 0, SS.W, SS.H);
-  // the light band: along the diagonal, one crossing every 40 s
-  const span = SS.W + SS.H, pos = still ? span * .35 : ((t / 40 + .3) % 1) * (span + 600) - 300;
-  if (!still && SS.cells.length && Math.random() < .08 && SS.hot.length < 5) {
-    const i = Math.floor(Math.random() * SS.cells.length);
-    if (!SS.mark.includes(i)) SS.hot.push({ i, t });
-  }
-  SS.hot = SS.hot.filter(h => t - h.t < 9);
-  const heat = new Map(SS.hot.map(h => [h.i, 1 - (t - h.t) / 9]));
-  SS.cells.forEach((c, i) => {
-    const d = (c.x + c.y) - pos, band = Math.exp(-(d * d) / (2 * 200 * 200));
-    let col = mix(c.base, [92, 104, 116], band * .7);
-    if (SS.mark.includes(i)) col = mix(col, [70, 82, 94], .75);
-    const h = heat.get(i);
-    if (h != null) col = h > .7 ? mix([242, 102, 43], [255, 181, 71], (h - .7) / .3) : mix(col, h > .35 ? [242, 102, 43] : [184, 64, 26], Math.min(1, h / .35));
-    if (i === SS.mark[0]) col = [242, 102, 43];
-    hexPath(g, c.x, c.y, SS.R); g.fillStyle = `rgb(${col})`; g.fill();
-  });
-}
-const still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
-function saverLoop() {
-  if (!SS.on) return;
-  if (!document.hidden) saverFrame(false);
-  SS.timer = setTimeout(saverLoop, 125);   // 8 frames a second is plenty for a 40 s sweep and 9 s fades
-}
-function saver(on) {
-  if (on === SS.on) return;
-  SS.on = on; clearTimeout(SS.timer);
-  if (!on) return;
-  SS.t0 = performance.now(); SS.hot = [];
-  saverLayout();
-  if (still()) return saverFrame(true);
-  saverLoop();
-}
-new ResizeObserver(() => { if (SS.on) { saverLayout(); saverFrame(true); } }).observe($(".hero"));
 
 /* ---- the whole page ---- */
 function draw() {
@@ -834,17 +876,14 @@ function draw() {
   drawModels(models, eng.model);
   drawUnload(models, live);
   drawTotals(M.totals);
-  // no model: the screen saver takes the hero, with one line on how to load one
   $(".hero").classList.toggle("empty", none);
   $("#none").hidden = !none;
-  if (none && !$("#ss")) html($("#none"), `<canvas id="ss" aria-hidden="true"></canvas>`);
-  saver(none);
   drawHero(live, hist, reqs, M.best || {}, slots, total);
-  if (!none) drawExperts(eng, reqs[0], Math.max(0, ((M.hardware || {}).gpus || []).length - 1));
   drawTabs(live, reqs, slots, total, (M.hardware || {}).gpus || []);
   // only the open pane is drawn; the others are drawn when opened
   if (tab === "req") drawReq(live, reqs, total);
   else if (tab === "slots") drawSlots(slots, slots.map((_, k) => tail((hist.slot_tok_s || [])[k])), reqs, total);
+  else if (tab === "stats") drawStats(live, reqs, eng, none);
   else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
 }
 
@@ -940,6 +979,13 @@ const connectState = stream(() => "api/state/stream", data => {
   if (state === "locked" || state === "offline") {
     $("#auth").hidden = state !== "locked"; M = null;
     setState("offline", state === "locked" ? "Locked" : "Offline");
+    text($("#dec-v"), "–");
+    text($("#live-badge"), state === "locked" ? "Locked" : "Offline");
+    $("#live-badge").dataset.on = "no";
+    drawTrace([], null);
+    $("#p-req").innerHTML = "";
+    drawn.delete($("#p-req"));
+    $("#unload").disabled = true;
   }
 });
 let lastLog = null, logInstance = null;
@@ -964,7 +1010,7 @@ $("#auth").onsubmit = e => {
 };
 
 /* ---- pricing dialog ---- */
-/* ---- support: the footer heart opens a quiet dialog of links; it never opens by itself ---- */
+/* ---- Project, licence and upstream credits ---- */
 function openSupport() {
   let d = $("#support-dlg");
   if (!d) {
@@ -972,9 +1018,8 @@ function openSupport() {
     const out = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     const link = (href, name, note) => `<a class="support-link" href="${href}" target="_blank" rel="noopener noreferrer"><b>${name}</b><span>${note}</span>${out}</a>`;
     d.innerHTML = `<form method="dialog">
-<div class="price-head"><h3>Support Basalt</h3><p>Basalt is free and MIT licensed. Sponsorship pays for the tokens behind its development and for time on more hardware to test on.</p></div>
-<div class="support-links">${link("https://github.com/sponsors/jesdga95", "GitHub Sponsors", "monthly or one-time")}${link("https://ko-fi.com/jesdga", "Ko-fi", "one-time")}${link("https://paypal.me/jesdga", "PayPal", "one-time")}</div>
-<p class="support-alt">No money needed to help: a <a href="https://github.com/jesdga95/basalt/blob/main/docs/community.md" target="_blank" rel="noopener noreferrer">community benchmark run</a> from your hardware helps too.</p>
+<div class="price-head"><h3>Rhyolite</h3><p>Local inference on NVIDIA Blackwell. Built on Basalt and released under the MIT license.</p></div>
+<div class="support-links">${link("https://github.com/Nesbesss/rhyolite", "Rhyolite", "source and documentation")}${link("https://github.com/Nesbesss/rhyolite/blob/main/docs/precision/rhyolite-samplers.md", "Samplers", "speed and quality")}${link("https://github.com/jesdga95/basalt", "Basalt", "upstream engine")}${link("https://github.com/sponsors/jesdga95", "Support Basalt", "GitHub Sponsors")}</div>
 <div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost">Close</button></div></form>`;
     document.body.append(d);
     d.onclick = e => { if (e.target === d) d.close(); };

@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Basalt</title>
+<meta name="theme-color" content="#101011">
+<title>Rhyolite · Live inference</title>
 <link rel="icon" href="web/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="web/favicon-32.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="web/apple-touch-icon.png" sizes="180x180">
@@ -13,23 +14,25 @@
 <script defer src="web/logs.js"></script>
 <script defer src="web/app.js"></script>
 </head>
-<body>
-
+<body class="dashboard">
 <header class="top">
-  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></div>
+  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Rhyolite</span></div>
   <div class="crumb">
-    <span class="crumb-sep" aria-hidden="true">/</span>
     <span class="model" id="model"></span>
     <div class="ms" id="models" hidden></div>
+    <span id="quant" hidden></span>
     <button type="button" class="unload" id="unload" hidden>Unload</button>
   </div>
   <span class="grow"></span>
-  <span class="sp">
-    <span class="lab"><span class="state" id="state" data-s="offline">Connecting</span><span class="state" id="pct" data-s="loading" hidden></span></span>
+  <span class="sp" role="status">
+    <span class="lab"><span class="state" id="state" data-s="offline">Connecting</span><span id="pct" hidden></span></span>
     <span class="pbar" id="pbar" hidden><i></i></span>
   </span>
   <span class="where" id="host"></span>
   <span class="where" id="keyed" hidden>API key</span>
+  <button type="button" class="icon" id="support" title="About Rhyolite" aria-label="About Rhyolite">
+    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.4"/></svg>
+  </button>
 </header>
 
 <form class="auth" id="auth" hidden>
@@ -39,55 +42,92 @@
 </form>
 
 <main>
-  <!-- decode, prefill and where the experts are; with no model, the screen saver -->
-  <section class="hero" aria-label="Speed and where the experts live">
-    <div class="col dec">
-      <div class="hd"><div class="k" id="dec-k">Decode</div><div class="v big" id="dec-v">-</div><div class="sub" id="dec-sub"></div></div>
-      <div class="ch big" id="dec-chart"></div>
+  <section class="hero" aria-label="Live performance">
+    <div class="scope surface">
+      <div class="scope-head">
+        <h1><svg viewBox="0 0 24 24"><path d="M2 12h4l3-9 5 18 3-9h5"/></svg>Decode speed</h1>
+        <span id="live-badge" class="badge">Connecting</span>
+        <div class="grow"></div>
+        <div id="ranges" class="ranges" role="group" aria-label="History window">
+          <button type="button" data-span="15" aria-pressed="false">15s</button>
+          <button type="button" data-span="30" aria-pressed="false">30s</button>
+          <button type="button" data-span="60" aria-pressed="true">1m</button>
+        </div>
+        <button type="button" class="icon" id="focus-mode" aria-label="Focus mode" title="Focus mode (F)" aria-pressed="false">
+          <svg viewBox="0 0 24 24"><path d="M9 4H4v5m0 6v5h5m6 0h5v-5m0-6V4h-5"/></svg>
+        </button>
+      </div>
+      <div class="readout"><strong id="dec-v">–</strong><span>tok/s</span></div>
+      <div class="trace" id="dec-chart" tabindex="0" role="img" aria-label="Recent decode speed">
+        <div id="grid"></div><div id="curve"></div><div id="axis"></div>
+        <div id="cursor" hidden><span></span></div>
+        <div id="none" hidden>Choose a model to start</div>
+      </div>
+      <div class="measures">
+        <div title="Mean decode rate of the latest completed request"><span>Last reply</span><strong id="last-v">–</strong></div>
+        <div title="Total output tokens divided by engine decode time for completed requests"><span>Session avg</span><strong id="avg-v">–</strong></div>
+        <div id="record" title="Fastest qualifying completed request since startup"><span>Peak decode</span><strong id="peak-v">–</strong></div>
+        <div id="prefill" title="Latest read of at least 512 new prompt tokens"><span id="pre-k">Last prefill</span><strong id="pre-v">–</strong></div>
+      </div>
     </div>
-    <div class="col pc">
-      <div class="hd"><div class="k" id="pre-k">Prefill</div><div class="v mid" id="pre-v">-</div><div class="sub" id="pre-sub"></div></div>
-      <div class="ch big" id="pre-chart"></div>
-    </div>
-    <div class="none" id="none" hidden></div>
-    <div class="col exp">
-      <div class="k" id="exp-h">Experts</div>
-      <div class="leg" id="exp-leg"></div>
-      <div class="map" id="exp-map"></div>
-      <div class="key" id="exp-key"></div>
-    </div>
+    <aside class="telemetry">
+      <section class="surface request">
+        <header><svg viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m9 0h7"/></svg><h2 id="request-title">Request</h2><span class="grow"></span><span id="elapsed"></span></header>
+        <div class="read-pair">
+          <div><span>Prompt</span><strong id="prompt-v">–</strong></div>
+          <div><span>Generated</span><strong id="output-v">–</strong></div>
+        </div>
+        <div class="meter-legend"><span>Context</span><span id="ctx-v">–</span></div>
+        <div class="meter" id="ctx-meter"><i></i></div>
+      </section>
+      <section class="surface device">
+        <header><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx=".5"/><path d="M9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></svg><h2 id="gpu-name">GPU</h2><span class="grow"></span><span id="gpu-index"></span></header>
+        <div class="read-pair triple">
+          <div><span>Load</span><strong id="util-v">–</strong></div>
+          <div><span>Temp</span><strong id="temp-v">–</strong></div>
+          <div><span>Power</span><strong id="power-v">–</strong></div>
+        </div>
+        <div class="meter-legend"><span>VRAM</span><span id="vram-v">–</span></div>
+        <div class="meter" id="vram-meter"><i></i></div>
+      </section>
+    </aside>
   </section>
 
-  <!-- everything else: a panel of fixed height under the hero; tables and the log scroll inside it -->
-  <section class="panel" aria-label="Details">
+  <section class="panel surface" aria-label="Server activity">
     <nav class="tabs" aria-label="Details">
       <div id="tabs" role="tablist"></div>
       <span class="grow"></span>
       <div class="tog" id="lfilter" role="group" aria-label="Log level" hidden>
-        <button type="button" data-f="all" aria-pressed="true">All</button><span aria-hidden="true">·</span><button type="button" data-f="warn" aria-pressed="false">Warnings</button>
+        <button type="button" data-f="all" aria-pressed="true">All</button><button type="button" data-f="warn" aria-pressed="false">Warnings</button>
       </div>
       <button type="button" class="jump" id="jump" hidden>Jump to latest</button>
+      <a id="monitor" href="api-monitor" title="Inspect requests and responses">Inspector<svg viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
     </nav>
     <div class="body">
       <section class="pane" id="p-req" role="tabpanel" hidden></section>
       <section class="pane" id="p-slots" role="tabpanel" hidden></section>
       <section class="pane" id="p-hw" role="tabpanel" hidden></section>
+      <section class="pane" id="p-stats" role="tabpanel" hidden>
+        <div class="breakdown">
+          <div class="exp">
+            <h3 id="exp-h">Experts</h3>
+            <div class="leg" id="exp-leg"></div>
+            <div class="map" id="exp-map"></div>
+            <div class="key" id="exp-key"></div>
+          </div>
+          <div id="token-chart"></div><div id="cache-detail"></div><div id="session-detail"></div>
+        </div>
+      </section>
       <section class="pane logs" id="p-logs" role="tabpanel" hidden>
         <div class="lstat" id="log-status">Connecting</div>
         <div id="log" role="log" aria-live="off" tabindex="0"></div>
       </section>
     </div>
   </section>
-
 </main>
-
-<!-- always on screen: the newest log line (opens Logs) and the session totals -->
 <footer class="tail">
   <button type="button" class="ticker" id="ticker" title="Open the logs (L)"><span id="ticker-t"></span></button>
   <button type="button" class="tot" id="totals" title="Pricing and totals"></button>
-  <a class="tot" id="monitor" href="api-monitor" title="Every request with its input, answer and reasoning">Requests</a>
-  <button type="button" class="heart" id="support" title="Support Basalt" aria-label="Support Basalt"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 14s-5.5-3.4-5.5-7.4A3 3 0 0 1 8 4.6a3 3 0 0 1 5.5 2c0 4-5.5 7.4-5.5 7.4z" fill="currentColor"/></svg></button>
 </footer>
-
 </body>
 </html>

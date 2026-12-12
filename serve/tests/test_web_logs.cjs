@@ -75,6 +75,23 @@ vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8"
 assert.deepEqual(JSON.parse(JSON.stringify(ctx.emptyState)), { logCount: 0, warnCount: 0, placeholder: ["No log lines yet."] });
 assert.deepEqual(JSON.parse(JSON.stringify(ctx.loadedState)), { logCount: 3, warnCount: 2, classes: ["", "warn", "err"], tickerLvl: "err" });
 
+// Decode is the current server sample only, even when the previous generation was fast.
+const previous = [{ decode_tok_s: 531.9, prompt_tokens: 2016, reused: 1000, prompt_ms: 200 }];
+const summary = live => ctx.rateSummary(live, previous, { written: 1560, decode_ms: 4000 }, { decode: { tok_s: 620 } });
+assert.equal(summary({ state: "generating", tok_s: 391.3 }).current, 391.3);
+assert.equal(summary({ state: "generating" }).current, null);
+assert.equal(summary({ state: "loading", tok_s: 700 }).current, null);
+for (const state of ["idle", "reading", "asleep"]) {
+  const view = summary({ state, tok_s: 521 });
+  assert.equal(view.current, 0);
+  assert.equal(view.last, 531.9);
+  assert.equal(view.best, 620);
+  assert.equal(view.avg, 390);
+  assert.equal(view.pre, 5080);
+}
+assert.equal(summary({ state: "reading", prefill_tok_s_mean: 8300 }).pre, 8300);
+assert.equal(ctx.rateSummary({ state: "idle" }, [], {}, {}).avg, null);
+
 // Verify app.js tolerates restricted sessionStorage (private mode / sandboxed iframe).
 const restrictedCtx = {
   ...ctx,
