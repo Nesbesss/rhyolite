@@ -21,6 +21,7 @@ sys.path.insert(0, str(TOOLS))
 
 import check_benchmarks as cb  # noqa: E402
 import check_isa_isolation as isa  # noqa: E402
+import check_pdl_order as pdl  # noqa: E402
 import community_calibrate as cal  # noqa: E402
 import community_gate as gate  # noqa: E402
 import greedy_identity as gi  # noqa: E402
@@ -324,6 +325,27 @@ class TestPplGate(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertLess(elapsed, 5.0)
             (out_dir / "engine.log").unlink()  # fails on Windows if log handle leaked
+
+
+class TestPdlOrder(unittest.TestCase):
+    def test_wide_product_has_two_single_factors_and_a_paired_addend(self):
+        for op in ("IMAD.WIDE.U32", "IMAD.WIDE"):
+            lines = [
+                "/*0000*/ LDC R3, c[0x0][0x380] ;",
+                "/*0010*/ @!P2 LDC.64 R4, c[0x0][0x3a8] ;",
+                "/*0020*/ LDC R6, c[0x0][0x388] ;",
+                "/*0030*/ LDC R7, c[0x0][0x3a0] ;",
+                "/*0040*/ LDC R8, c[0x0][0x390] ;",
+                "/*0050*/ LDC R9, c[0x0][0x398] ;",
+                f"/*0060*/ {op} R8, R3, R6, R8 ;",
+                "/*0070*/ LDG.E.128.CONSTANT R16, desc[UR8][R8.64] ;",
+                "/*0080*/ ACQBULK ;",
+                "/*0090*/ LDG.E.CONSTANT R10, desc[UR8][R4.64] ;",
+            ]
+            self.assertEqual(pdl.scan_function("test", lines), [(0x70, {"p+0", "p+8", "p+16", "p+24"})])
+            # An actual read of the activation pointer before the wait is still reported.
+            lines[6] = f"/*0060*/ {op} R8, R3, 0x600, R4 ;"
+            self.assertEqual(pdl.scan_function("test", lines), [(0x70, {"p+0", "p+40"})])
 
 
 class TestCheckIsaIsolation(unittest.TestCase):

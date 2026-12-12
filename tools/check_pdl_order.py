@@ -113,10 +113,15 @@ class Tracer:
             if am and not op.startswith(('LDS', 'LDL')):
                 out |= self.before(j, am.group(1), depth + 1)   # a pointer loaded from memory
             return frozenset(out)
-        for rk, rnum in REG.findall(src):
-            out |= self.before(j, rk + rnum, depth + 1)
-            if width(op) == 2:
-                out |= self.before(j, '%s%d' % (rk, int(rnum) + 1), depth + 1)
+        # IMAD.WIDE multiplies two 32-bit operands before adding a 64-bit
+        # value. Only the addend reads a register pair. The register after
+        # either factor may hold an unrelated activation pointer.
+        for index, operand in enumerate(src.split(', ')):
+            paired = width(op) == 2 and (not op.startswith('IMAD.WIDE') or index >= 2)
+            for rk, rnum in REG.findall(operand):
+                out |= self.before(j, rk + rnum, depth + 1)
+                if paired:
+                    out |= self.before(j, '%s%d' % (rk, int(rnum) + 1), depth + 1)
         return frozenset(out)
 
 
