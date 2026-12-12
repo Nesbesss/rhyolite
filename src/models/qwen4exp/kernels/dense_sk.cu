@@ -368,6 +368,13 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
     // columns (its weights read in more CTAs).  The tile shapes are the fastest measured on the RTX 5090 at each width.
     const int rows = n0 + n1;
     const bool by128 = n0 % 128 == 0 && n1 % 128 == 0;
+    // In a short query projection, put all token columns in one eight-column tile.
+    if constexpr (CH == 4) {
+        if (ncols <= 8 && n1 == 0 && n0 == 8192) {
+            launch_mma<CH, 64, 8, 4, 1, 5>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+            return;
+        }
+    }
     // The output projection has enough 32-row tiles for the tensor-core chain even at a single column.
     if (ncols <= 8 && n1 == 0 && CH == 8 && n0 == 2048) {
         launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
