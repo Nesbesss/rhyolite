@@ -16,7 +16,9 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -56,6 +58,63 @@ void reference(const std::vector<uint16_t>& x, const std::vector<uint16_t>& w, l
     }
 }
 
+// Compare the two projections to independent single-column launches. A suffix puts the last token at
+// every position in a verification window. One allocation holds both weight matrices.
+int check_pair() {
+    namespace K = basalt::kernels;
+    constexpr int H = 2048, R = 256, T = 8;
+    std::mt19937 rng(1739);
+    const auto sample = [&]() { return (int(rng() >> 8) - 8388608) * 0x1p-22f; };
+    std::vector<float> x(H * T), got((R + 1) * T), ref(got.size());
+    std::vector<uint16_t> w(H * (R + 1));
+    for (auto& f : x) f = sample();
+    for (auto& v : w) v = bf16_from_f32(sample() * 0.05f);
+    float *dx = nullptr, *dy = nullptr;
+    uint16_t* dw = nullptr;
+    check(cudaMalloc(&dx, x.size() * sizeof(float)), "pair x");
+    check(cudaMalloc(&dw, w.size() * sizeof(uint16_t)), "pair w");
+    check(cudaMalloc(&dy, got.size() * sizeof(float)), "pair y");
+    check(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "upload x");
+    check(cudaMemcpy(dw, w.data(), w.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "upload w");
+    for (int t = 0; t < T; ++t)
+        K::bf16_gemv_fp32_mmvf(dx + t * H, dw, dy + t * (R + 1), H, R + 1, nullptr);
+    check(cudaMemcpy(ref.data(), dy, ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "read reference");
+    int bad = 0;
+    double worst = 0, rel = 0;
+    uint64_t hash = 14695981039346656037ull;
+    for (int n = 1; n <= T; ++n) {
+        check(cudaMemset(dy, 0xff, got.size() * sizeof(float)), "clear pair output");
+        K::bf16_gemv_fp32_mmvf_pair(dx + (T - n) * H, H, dw, dy, R, R, dw + H * R, dy + T * R, 1, 1, H, n, nullptr);
+        check(cudaMemcpy(got.data(), dy, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "read pair output");
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r <= R; ++r) {
+                const float f = got[r < R ? t * R + r : T * R + t];
+                if (t >= n) {
+                    bad += !std::isnan(f);
+                    continue;
+                }
+                const int k = T - n + t;
+                bad += !std::isfinite(f) || std::memcmp(&f, &ref[k * (R + 1) + r], sizeof(float)) != 0;
+                uint32_t bits;
+                std::memcpy(&bits, &f, 4);
+                hash = (hash ^ bits) * 1099511628211ull;
+                if (n != T) continue;
+                double dot = 0;
+                for (int i = 0; i < H; ++i) dot += (double) x[k * H + i] * f32_from_bf16(w[r * H + i]);
+                const double err = std::abs(dot - f);
+                worst = std::max(worst, err);
+                rel = std::max(rel, err / std::max(std::abs(dot), 1.e-8));
+            }
+        }
+    }
+    check(cudaFree(dx), "free x");
+    check(cudaFree(dw), "free w");
+    check(cudaFree(dy), "free y");
+    std::printf("pair T=1..8 hash %016llx, GPU mismatches %d, CPU max abs %.9g, max rel %.9g (floor 1e-8)\n",
+                (unsigned long long) hash, bad, worst, rel);
+    return bad + (worst > 1.e-5);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -65,6 +124,8 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "usage: bf16_gemv_parity [--selftest]\n"); return 2; }
     }
     int bad = 0;
+
+    bad += check_pair();
 
     // THE REAL SHAPES, because a kernel that only works on a square toy is not a kernel this engine can use.
     // `ssm_alpha` is [2560, 48] - a wide reduction and 48 outputs - and `indexer.k_proj` is [2560, 128].
