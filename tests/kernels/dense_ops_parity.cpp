@@ -465,6 +465,46 @@ int main() {
             }
             std::printf("candidate_path pairs    cases differing from the walk alone: %d of %d\n", bad, cases);
             if (bad) ++fails;
+            {   // CandidateDrawDyn parity (unfiltered matches static CandidateDraw bit-for-bit; filtered q_p is a valid distribution covering ids[p])
+                basalt::kernels::CandidateDrawDyn* d_dyn = nullptr;
+                cudaMalloc(&d_dyn, sizeof(basalt::kernels::CandidateDrawDyn));
+                int dyn_bad = 0;
+                // 1) Unfiltered dynamic draw vs static draw (temperature 0.8)
+                basalt::kernels::CandidateDrawDyn h_dyn{};
+                h_dyn.temperature = 0.8f; h_dyn.top_p = 1.0f; h_dyn.min_p = 0.0f; h_dyn.top_k = 0; h_dyn.seed = 1234; h_dyn.pos0 = 99;
+                cudaMemcpy(d_dyn, &h_dyn, sizeof(h_dyn), cudaMemcpyHostToDevice);
+                basalt::kernels::CandidateDraw dr_s;
+                dr_s.temperature = 0.8f; dr_s.seed = 1234; dr_s.pos0 = 99; dr_s.q_ids = dq_ids; dr_s.q_p = dq_p;
+                basalt::kernels::candidate_path(dlp, basalt::kernels::kLogprobStride, 16, dh, dp, ds, R, da, P, dids, dconf, dr_s, S, nullptr, nullptr, dpairs);
+                auto si = down(dids, P); auto sc = down(dconf, P); auto sq = down(dq_ids, (size_t) P * 16); auto sp = down(dq_p, (size_t) P * 16);
+                basalt::kernels::CandidateDraw dr_d;
+                dr_d.q_ids = dq_ids; dr_d.q_p = dq_p; dr_d.dyn = d_dyn;
+                basalt::kernels::candidate_path(dlp, basalt::kernels::kLogprobStride, 16, dh, dp, ds, R, da, P, dids, dconf, dr_d, S, nullptr, nullptr, dpairs);
+                auto di = down(dids, P); auto dc = down(dconf, P); auto dq = down(dq_ids, (size_t) P * 16); auto dpv = down(dq_p, (size_t) P * 16);
+                if (si != di || std::memcmp(sc.data(), dc.data(), P * 4) != 0 || sq != dq || std::memcmp(sp.data(), dpv.data(), sp.size() * 4) != 0)
+                    ++dyn_bad;
+                // 2) Filtered dynamic draw (temperature=0.5, top_p=0.95, min_p=0.02, top_k=10): pairs == walk, valid normalized q_p covering picked token
+                h_dyn.temperature = 0.5f; h_dyn.top_p = 0.95f; h_dyn.min_p = 0.02f; h_dyn.top_k = 10; h_dyn.seed = 5678; h_dyn.pos0 = 200;
+                cudaMemcpy(d_dyn, &h_dyn, sizeof(h_dyn), cudaMemcpyHostToDevice);
+                basalt::kernels::candidate_path(dlp, basalt::kernels::kLogprobStride, 16, dh, dp, ds, R, da, P, dids, dconf, dr_d, S, nullptr, nullptr, nullptr);
+                auto fi0 = down(dids, P); auto fq0 = down(dq_ids, (size_t) P * 16); auto fp0 = down(dq_p, (size_t) P * 16);
+                basalt::kernels::candidate_path(dlp, basalt::kernels::kLogprobStride, 16, dh, dp, ds, R, da, P, dids, dconf, dr_d, S, nullptr, nullptr, dpairs);
+                auto fi1 = down(dids, P); auto fq1 = down(dq_ids, (size_t) P * 16); auto fp1 = down(dq_p, (size_t) P * 16);
+                if (fi0 != fi1 || fq0 != fq1 || std::memcmp(fp0.data(), fp1.data(), fp0.size() * 4) != 0) ++dyn_bad;
+                for (int p = 0; p < P; ++p) {
+                    double sum = 0.0, qpick = 0.0;
+                    for (int k = 0; k < 16; ++k) {
+                        const float qk = fp1[(size_t) p * 16 + k];
+                        if (!(qk >= 0.0f)) ++dyn_bad;
+                        sum += qk;
+                        if (fq1[(size_t) p * 16 + k] == fi1[p]) qpick = qk;
+                    }
+                    if (std::fabs(sum - 1.0) > 1e-4 || !(qpick > 0.0)) ++dyn_bad;
+                }
+                cudaFree(d_dyn);
+                std::printf("candidate_path dyn      failures: %d\n", dyn_bad);
+                if (dyn_bad) ++fails;
+            }
             {   // more positions than a grid's height: with a pair buffer it takes the walk alone, the same picks
                 const int LP = 65536, LT = 1, LR = 32;
                 std::vector<float> lpl((size_t) LP * basalt::kernels::kLogprobStride, 0.f);
