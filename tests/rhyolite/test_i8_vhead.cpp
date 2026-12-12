@@ -31,7 +31,7 @@ static uint32_t fbits(float f) {
 }
 
 // Exercise partial grids, the 80-block row's partial warp, repeated scores, and the
-// transition between reading five and six high bits. Every nonzero column has scale one.
+// transition between reading four, five and six high bits. Every nonzero column has scale one.
 static int check_cutoff(int N) {
     namespace K = basalt::kernels;
     constexpr int V = 2053, T = 8;
@@ -51,8 +51,8 @@ static int check_cutoff(int N) {
         x[5 * N + i] = i % 13 ? float(int(rng() % 5) - 2) : 127.f;
         x[6 * N + i] = int(rng() % 255) - 127;
         x[7 * N + i] = int(rng() % 255) - 127;
-        for (int r = 0; r < 8; ++r) weights[r * N + i] = (int8_t) ((rng() & 0xf8) | r);
-        for (int r = 8; r < 16; ++r) weights[r * N + i] = (i & 7) == (r & 7) ? 127 : -128;
+        for (int r = 0; r < 16; ++r) weights[r * N + i] = (int8_t) ((rng() & 0xf0) | r);
+        for (int r = 16; r < 24; ++r) weights[r * N + i] = (i & 7) == (r & 7) ? 127 : -128;
     }
     x[6 * N] = x[7 * N] = 127.f;
     for (int t = 0; t < T; ++t) {
@@ -76,6 +76,22 @@ static int check_cutoff(int N) {
     ck(cudaMemcpy(head + K::i8p_scales_offset(V, N), sw.data(), V * sizeof(float), cudaMemcpyHostToDevice), "scales");
     ck(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "input");
     if (!K::i8p_pack(head, N, V, nullptr)) return 1;
+    // Each possible low nibble appears in every column of one row. Check both row sums at
+    // their extrema, including the partial final warp of a 2560-wide head.
+    uint32_t costs[16];
+    ck(cudaMemcpy(costs, head + K::i8p_cost_offset(V, N), sizeof costs, cudaMemcpyDeviceToHost), "row costs");
+    for (int r = 0; r < 16; ++r) {
+        const int steps[] = {1, 2, 3, 4, 6, 8, 11};
+        const int m = std::min(r, 15 - r);
+        const int lo = 7 - m;
+        const int hi = std::abs(2 * (r & 7) - 7) / 2;
+        const unsigned cost4 = std::accumulate(steps, steps + lo, 0) * N;
+        const unsigned cost5 = ((1u << hi) - 1) * N;
+        if ((costs[r] >> 15) != cost4 || (costs[r] & 0x7fffu) != cost5) {
+            std::fprintf(stderr, "bad screening cost N=%d row=%d\n", N, r);
+            return 1;
+        }
+    }
     int tag = 0;
     for (int n = 1; n <= T; ++n) {
         K::w8a8_quantize(dx + (T - n) * N, &tag, N, n, nullptr);
@@ -380,6 +396,11 @@ int main(int argc, char** argv) {
             float ms = 0;
             ck(cudaEventElapsedTime(&ms, e0, e1), "be");
             *out_ms = ms / iters;
+            // Minimum weight traffic for this pass. Surviving rows require additional bit planes.
+            const int bits = keep == 0 ? 8 : keep == 1 ? 4 : T == 8 ? 6 : 5;
+            const double bytes = (double) N * V * bits / 8;
+            std::printf("  head T=%d K=%d %.2f us, %.2f GB/s (first-pass weight bytes)\n",
+                        T, keep, *out_ms * 1000., bytes / (*out_ms * 1e6));
         }
         std::printf("BENCH T=%d: flat=%.3f ms | i8p K=1=%.3f ms (%+.3f ms, %+.1f%%) | K=20=%.3f ms (%+.3f ms, %+.1f%%) | K=0=%.3f ms\n",
                     T, flat_ms[T], k1_ms, k1_ms - flat_ms[T], 100.0 * (k1_ms - flat_ms[T]) / flat_ms[T],
