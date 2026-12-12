@@ -28,8 +28,9 @@ void dec_moe_route(const DmRouteArgs& a, void* stream) {
 
 bool dec_moe_nvfp4_ok(const NativeExpertLayout& L) {
     return L.gu_type == 40 && L.up_type == 40 && L.d_type == 40 && L.n_embd == 2048 && L.n_ff == 512 &&
-           !L.gelu && L.swiglu_limit == 0.f && L.gate_softcap == 0.f && L.up_softcap == 0.f &&
-           native_grouped_gu2() >= 2 && !native_grouped_v1() && !iq_old_kernels() && native_expert_phase() == 0;
+           L.gu_row == 1152 && L.d_row == 288 && !L.gelu && L.swiglu_limit == 0.f && L.gate_softcap == 0.f &&
+           L.up_softcap == 0.f && native_grouped_gu2() >= 2 && !native_grouped_v1() && !iq_old_kernels() &&
+           native_expert_phase() == 0;
 }
 
 void dec_moe_nvfp4(const NativeExpertLayout& L, const DmPlan* plan, const void* rows, void* scratch, float* out,
@@ -41,14 +42,12 @@ void dec_moe_nvfp4(const NativeExpertLayout& L, const DmPlan* plan, const void* 
     const auto s = (cudaStream_t) stream;
     float* gate = (float*) scratch;
     float* up = gate + cap * 512;
-    auto* hq = (block_q8_1*) (gate + 3 * cap * 512);
-    dm_nvfp4_gate_up<<<dim3(128, cap), 256, 0, s>>>(plan, (const DmAct2048*) rows, L, gate, up);
+    auto* hq = (DmAct<512>*) (gate + 3 * cap * 512);
+    dm_nvfp4_gate_up<<<dim3(128, cap), 256, 0, s>>>(plan, (const DmAct<2048>*) rows, L, gate, up);
     check("dec_moe_nvfp4/gu");
-    launch_dependent(swiglu_q8_1_entries_pdl_kernel, dim3(2 * cap), s, (const float*) gate, (const float*) up,
-                     plan->start, plan->counts, 512, hq);
+    launch_dependent(dm_nvfp4_swiglu, dim3(2 * cap), s, (const float*) gate, (const float*) up, plan, hq);
     check("dec_moe_nvfp4/swiglu");
-    launch_dependent(native_down_sub8_kernel<40, true, 32>, dim3(64, cap), s, plan->ptr, plan->start, plan->counts,
-                     plan->dst, hq, L, out);
+    launch_dependent(dm_nvfp4_down, dim3(64, cap), s, plan, (const DmAct<512>*) hq, L, out);
     check("dec_moe_nvfp4/down");
 }
 
