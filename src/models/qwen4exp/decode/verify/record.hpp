@@ -76,6 +76,7 @@ struct Verifier::WindowRecorder {
     kernels::GdnCommitLayers lazy_args{};
     bool lz_open = false;   // a lazy launch not joined yet
     bool ring_fork = false;   // the group's ring stream is joined in post
+    bool packed_nvfp4 = false;   // this layer's device plan feeds the short NVFP4 gate/up
     int mid_ord = 0;   // the mid chain's launches so far in this graph
     bool glue_on = false;   // post's gate/up launch plans the group's VRAM share
     bool comb_def = false;   // post left the routed experts' combine to the next layer's first read (or flush_comb)

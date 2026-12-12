@@ -63,6 +63,7 @@ struct DmRouteArgs {
     unsigned int ctr_base = 0;       ///< arrivals before this launch (ring - 1) * blocks
     /// 0: all of the below; 1: only CUDA0's plan and the device q8_1 rows (no mapped writes, no doorbells); 2: only
     /// the ring (header, mapped rows through `xq_pub`, doorbells), e.g. on a side stream beside a mode-1 launch
+    /// 3: mode 1 with the short NVFP4 gate/up layout. Only dec_moe_nvfp4 reads those device rows.
     int mode = 0;
     void* xq_pub = nullptr;          ///< device scratch like xq (mode 2)
     const uint16_t* sh_gw = nullptr; ///< device: the shared expert's BF16 gate row (n_embd), or null
@@ -86,6 +87,12 @@ struct DmRouteArgs {
 /// Blocks dec_moe_route launches for `n_tok` rows (the arrival counter advances by this much).
 int dec_moe_route_blocks(int n_tok, int n_embd);
 void dec_moe_route(const DmRouteArgs& a, void* stream);
+
+/// The mode-3 plan and its gate/up use the same number of bytes as mode 1.
+/// The codes are permuted within each sub-block. The mapped ring keeps its usual representation.
+bool dec_moe_nvfp4_ok(const NativeExpertLayout& L);
+void dec_moe_nvfp4(const NativeExpertLayout& L, const DmPlan* plan, const void* rows, void* scratch, float* out,
+                   int cap, void* stream);
 
 /// DEC_GLUE & 1: CUDA0's grouped gate/up, SwiGLU and down launches (native_expert_grouped's DEC_GU2=2
 /// chain, the same bits) with the route's VRAM plan built inside the gate/up launch: every block groups the entries

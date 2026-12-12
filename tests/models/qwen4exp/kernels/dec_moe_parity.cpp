@@ -25,6 +25,7 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
@@ -248,9 +249,37 @@ double time_us(cudaStream_t s, int iters, const std::function<void()>& f) {
     return best;
 }
 
+// Decode NVFP4 nibbles and the Q8_1 bytes directly. Accumulate in double with the matrix scale last.
+double gate_dot(const uint8_t* expert, const K::NativeExpertLayout& L, int side, int row, const uint8_t* act) {
+    constexpr int codes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    const uint8_t* w = expert + (side ? L.up_off : 0) + row * L.gu_row;
+    float scale;
+    std::memcpy(&scale, expert + L.bytes - 16 + 4 * side, 4);
+    double sum = 0;
+    for (int i = 0; i < 2048; i += 16) {
+        const uint8_t* b = w + (i / 64) * 36;
+        const int part = i / 16 % 4;
+        const int v = b[part] & 127, e = v / 8;
+        const double s = v == 127 ? 0. : e ? std::ldexp(1.0 + (v % 8) / 8.0, e - 8) : v / 1024.0;
+        const uint8_t* q = act + (i / 32) * 36;
+        uint16_t half_bits;
+        std::memcpy(&half_bits, q, 2);
+        const double d = K::f32_from_f16(half_bits);
+        for (int j = 0; j < 16; ++j) {
+            const int c = (b[4 + part * 8 + j % 8] >> (j / 8 * 4)) & 15;
+            sum += (s * codes[c]) * (d * (int8_t) q[4 + i % 32 + j]);
+        }
+    }
+    return sum * scale;
+}
+
 // A peer row of misses forces the general planner. Compare both plans with an independent grouping by
 // first appearance, including duplicate routes, invalid ids and non-contiguous expert slots.
-void single_plan(int layer, K::DmRouteArgs a, int32_t* ids, int n_slots, const void* ref_q, bool bench, cudaStream_t s) {
+void single_plan(int layer, K::DmRouteArgs a, int32_t* ids, int n_slots, const void* ref_q, bool bench, cudaStream_t s,
+                 const K::NativeExpertLayout& L, const std::vector<uint8_t>& blobs, void* scratch, float* out) {
+    std::vector<float> first;
+    size_t packed_checks = 0, packed_bad = 0, ref_checks = 0;
+    double max_abs = 0, max_rel = 0;
     std::mt19937 rng(530);
     auto* slots = dmal<int32_t>(256);
     auto* misses = dmal<int32_t>(256);
@@ -275,6 +304,15 @@ void single_plan(int layer, K::DmRouteArgs a, int32_t* ids, int n_slots, const v
             for (int i = 0; i < n; ++i) {
                 route[i] = r == 1 ? i : r == 2 ? i % 8 : r == 3 ? 255 : (int) (rng() % (r < 8 ? 12 : 256));
                 if (r >= 4 && rng() % 8 == 0) route[i] = (rng() & 1) ? -1 : 256;
+            }
+            if (r == 2) for (int j = 0; j < 8; ++j) res[j] = j;
+            if (bench && (r == 1 || r == 9)) {
+                const int common = r == 1 ? 0 : 3;
+                for (int i = 0; i < n; ++i) {
+                    const int e = i % 8 < common ? i % 8 : i / 8 * (8 - common) + i % 8;
+                    route[i] = e % n_slots;
+                    res[route[i]] = (5 * route[i] + 1) % n_slots;
+                }
             }
             a.slot_off = (r & 1) ? off : nullptr;
             ck(cudaMemcpy(ids, route.data(), n * 4, cudaMemcpyHostToDevice), "route ids");
@@ -316,6 +354,87 @@ void single_plan(int layer, K::DmRouteArgs a, int32_t* ids, int n_slots, const v
                     std::printf("  plan T=%d %-7s %.3f us, %.1f GB/s (input + q8_1)\n", t,
                                 peer ? "general" : "single", us, (bytes + 4 * t * a.n_embd) / (1000 * us));
                 }
+                if (!peer && K::dec_moe_nvfp4_ok(L)) {
+                    const size_t bytes_out = (size_t) n * H * sizeof(float);
+                    ck(cudaMemsetAsync(out, 0x7d, bytes_out, s), "clear reference");
+                    K::native_expert_grouped(L, a.plan->ptr, a.plan->start, a.plan->counts, a.plan->dst, a.plan->tok,
+                                             n, n, ref_q, scratch, out, s);
+                    ck(cudaStreamSynchronize(s), "grouped reference");
+                    const auto ref = down(out, n * H);
+                    const auto ref_gu = down((float*) scratch, 2 * n * 512);
+
+                    auto packed = a;
+                    packed.mode = 3;
+                    ck(cudaMemsetAsync(a.plan, 0xee, sizeof expected, s), "clear packed plan");
+                    ck(cudaMemsetAsync(scratch, 0x7d, K::native_expert_scratch_bytes(n, FF), s), "clear packed scratch");
+                    ck(cudaMemsetAsync(out, 0x7d, bytes_out, s), "clear packed output");
+                    K::dec_moe_route(packed, s);
+                    K::dec_moe_nvfp4(L, a.plan, a.xq, scratch, out, n, s);
+                    ck(cudaStreamSynchronize(s), "packed launch");
+                    const auto val = down(out, n * H);
+                    const auto gu = down((float*) scratch, 2 * n * 512);
+                    const auto act = down((uint8_t*) a.xq, bytes);
+                    ck(cudaMemcpy(&got, a.plan, sizeof got, cudaMemcpyDeviceToHost), "packed plan");
+                    packed_bad += std::memcmp(&got, &expected, sizeof got) != 0;
+                    packed_bad += std::memcmp(val.data(), ref.data(), bytes_out) != 0;
+                    packed_checks += 2;
+                    for (int tok = 0; tok < t; ++tok) {
+                        const uint8_t* p = act.data() + tok * 2304;
+                        for (int b = 0; b < 64; ++b) {
+                            const uint8_t* z = q.data() + (tok * 64 + b) * 36;
+                            uint16_t h;
+                            std::memcpy(&h, z, 2);
+                            const float d = K::f32_from_f16(h);
+                            packed_bad += std::memcmp(&d, p + 2048 + b * 4, 4) != 0;
+                            for (int k = 0; k < 32; ++k)
+                                packed_bad += z[4 + k] != p[b * 32 + (k / 16) * 16 + 2 * (k % 8) + k / 8 % 2];
+                            packed_checks += 33;
+                        }
+                    }
+                    for (int side : {0, 1}) {
+                        const int pos = side * n * 512;
+                        for (int j = 0; j < ne * 512; ++j) {
+                            packed_bad += std::memcmp(&ref_gu[pos + j], &gu[pos + j], 4) != 0;
+                            ++packed_checks;
+                        }
+                        for (int g = 0; g < ng; ++g) {
+                            const size_t off = expected.ptr[g] - (unsigned long long) a.cache_base;
+                            for (int j = expected.start[g]; j < expected.start[g + 1]; ++j) {
+                                for (int row = (j * 23 + r * 13 + side) % 64; row < 512; row += 64) {
+                                    const double y = gate_dot(blobs.data() + off, L, side, row, q.data() + 2304 * expected.tok[j]);
+                                    const double err = std::fabs(gu[pos + j * 512 + row] - y);
+                                    if (!(err <= 2e-4 * (1.0 + std::fabs(y)))) ++g_fail;
+                                    max_abs = std::max(max_abs, err);
+                                    max_rel = std::max(max_rel, err / std::max(1e-8, std::fabs(y)));
+                                    ++ref_checks;
+                                }
+                            }
+                        }
+                    }
+                    if (bench && (r == 1 || r == 9)) {
+                        // A shuffled resident set with zero or three shared experts. Include both the
+                        // plan and the grouped projections. The numerator counts each weight blob once.
+                        for (int use_packed : {0, 1, 1, 0}) {
+                            const double us = time_us(s, 100, [&] {
+                                K::dec_moe_route(use_packed ? packed : a, s);
+                                if (use_packed) K::dec_moe_nvfp4(L, a.plan, a.xq, scratch, out, n, s);
+                                else K::native_expert_grouped(L, a.plan->ptr, a.plan->start, a.plan->counts,
+                                                              a.plan->dst, a.plan->tok, n, n, a.xq, scratch, out, s);
+                            });
+                            std::printf("  resident T=%d groups=%d entries=%d %-7s %.3f us, %.1f GB/s (weight bytes)\n",
+                                        t, ng, ne, use_packed ? "packed" : "grouped", us, ng * a.blob / (1000. * us));
+                        }
+                    }
+                    if (r == 2) {   // first token repeated in the last position, all tokens sharing the same eight experts
+                        if (t == 1) first = val;
+                        packed_bad += std::memcmp(val.data(), first.data(), first.size() * 4) != 0;
+                        ++packed_checks;
+                        if (t == 8) {
+                            packed_bad += std::memcmp(val.data() + 7 * 8 * H, first.data(), first.size() * 4) != 0;
+                            ++packed_checks;
+                        }
+                    }
+                }
                 K::DmRouteArgs pub = a;
                 pub.mode = 2;
                 pub.rows = (r & 1) != 0;
@@ -349,6 +468,11 @@ void single_plan(int layer, K::DmRouteArgs a, int32_t* ids, int n_slots, const v
         }
     }
     report("single and general plans vs CPU, q8_1 vs quantize", layer, bad, checks);
+    if (L.gu_type == 40) {
+        report("packed NVFP4 vs grouped, T=1..8", layer, packed_bad, packed_checks);
+        if (!packed_checks || !ref_checks) ++g_fail;
+        std::printf("  packed gate/up vs double: %zu rows, max_abs %.5g, max_rel %.5g\n", ref_checks, max_abs, max_rel);
+    }
     cudaFree(off); cudaFree(misses); cudaFree(slots);
 }
 
@@ -770,6 +894,7 @@ int main(int argc, char** argv) {
         }
         std::vector<float> x((size_t) MT * H);
         for (auto& v : x) v = nd(rng);
+        if (a3b && nvfp4) std::copy_n(x.begin(), H, x.begin() + 7 * H);
 
         struct Dev {
             uint8_t* blob = nullptr;
@@ -894,7 +1019,7 @@ int main(int argc, char** argv) {
             a.blob = (long long) L.bytes; a.x = dv[0].x; a.xq = d_xq2; a.plan = d_plan;
             a.ctr = d_ctr; a.ring_m = h_rings; a.layer = l; a.xq_pub = d_xq2;
             a.x_m = h_x; a.xq_m = h_xq; a.host_seq_m = h_words; a.peer_seq_m = h_words + 16;
-            single_plan(l, a, d_ids, NX, dv[0].xq, bench, s0);
+            single_plan(l, a, d_ids, NX, dv[0].xq, bench, s0, L, blobs, dv[0].scr, dv[0].out);
         }
         const std::vector<int> Ts = a3b ? std::vector<int>{1, 3, 8, 9, 12, 16} : std::vector<int>{1, 3, 8};
         for (int T : Ts) {

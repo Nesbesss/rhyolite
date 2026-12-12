@@ -301,6 +301,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the ring on its own stream, forked after the router, joined where the side branch is
     const bool pk_ring = dm && sh_fork && sh_stream == v_.sh_hi_ && v_.ring_hi_ != nullptr;
     ring_fork = pk_ring;
+    packed_nvfp4 = false;
     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
     glue_on = false;
     if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_hc && hc_fused_q8_rows_ok() && n <= kVerifySegMaxT) {   // (the read's published counts are one tile's)
@@ -447,7 +448,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 dec_moe_route(rp, v_.ring_hi_);
             }
             cudaEventRecord(v_.ev_ring_join_, v_.ring_hi_);
-            ra.mode = 1;
+            if (v_.dm_->vram < 0 && !ra.res1 && ra.n_x == 0 && n > 0 && n <= 8 && K == 8 && NE == 256 && N == 2048) {
+                const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
+                packed_nvfp4 = f.gu_act != basalt::kernels::cpu::kNativeActF32 &&
+                               dec_moe_nvfp4_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.f, f.up_type));
+            }
+            ra.mode = packed_nvfp4 ? 3 : 1;
         }
         if (!glue_on) dec_moe_route(ra, cs);
     } else if (route_planned) {
