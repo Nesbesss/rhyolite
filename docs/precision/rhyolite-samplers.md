@@ -22,20 +22,24 @@ Use the same model path for each build. The kit keeps separate learned expert pr
 
 For a direct CMake build, set `-DBASALT_MODELS=qwen4exp` and `-DRHYOLITE_SAMPLER=saved`, `502` or `protected`. Build the `basalt` target. A multi-model build requires `saved`. The two experiments flag themselves as lossy in the engine's startup and benchmark metadata.
 
-| Build | Linux executable | Draft temperature multiplier | Window threshold multiplier | Source snapshot |
+| Build | Linux executable | Draft temperature multiplier | Window threshold multiplier | Original pilot snapshot |
 | --- | --- | ---: | ---: | --- |
 | Saved | `bin/basalt` | 0.50 | 1.00 | [4d2b599](https://github.com/Nesbesss/rhyolite/tree/4d2b5993bbf33e7ea78b4302f2529884aa806158) |
 | Protected | `bin/basalt-protected` | 0.45 | 0.35 | [a4209e1](https://github.com/Nesbesss/rhyolite/tree/a4209e1e99496aaeb0aaea77c14adc7a8225364a) |
-| 502 | `bin/basalt-502` | 0.20 | 0.30 | [1795e92](https://github.com/Nesbesss/rhyolite/tree/1795e92ca16b9756f9fc513e196450555e4d3a46) |
+| 502 | `bin/basalt-502` | 0.45 | 0.30 | [1795e92](https://github.com/Nesbesss/rhyolite/tree/1795e92ca16b9756f9fc513e196450555e4d3a46) |
 
-The snapshots preserve the source used for the pilot. Use `main` for the integrated build options, automatic multipliers and separate binaries. The original snapshots took the multipliers through `dflash_temp_scale` and `cum_scale` at launch.
+The table lists the current defaults. The original 502 snapshot used a draft temperature multiplier of 0.20 and a different acceptance rule. The speed and agreement figures labeled as original or pilot below apply to those snapshots. Use `main` for the integrated build options, automatic multipliers and separate binaries. The original snapshots took the multipliers through `dflash_temp_scale` and `cum_scale` at launch.
 
 ## What changes during decoding
 
 Given a filtered target distribution P and a proposal distribution Q, the saved sampler accepts a draft token d with probability min(1, P(d)/Q(d)). On rejection it samples the positive residual of P minus Q. This preserves P.
 
 * **Protected** adjusts probabilities to increase overlap with Q while keeping the leading choice ahead of each runner-up. The adjusted path requires the standard sampled settings including temperature 1, top-k 20, top-p 0.95 and a 16-entry proposal. It falls back to the original rule for near ties, reserved tokens in the retained distribution and unsupported filters. The repetition guard inspects generated reasoning, excludes fenced code and stops at answer or tool boundaries. If it trips, the slot uses ordinary target draws for the rest of that request. It depends on the Qwen4 tokenizer's control and fence IDs.
-* **502** keeps any drawn proposal with positive probability in the filtered target. Rejections still use the original residual. This can change the most likely token and sustain a repetition loop.
+* **502** rejects a proposal outside the filtered target. When Q(d) exceeds P(d) > 0, the keep probability is `P(d) / (P(d) + 0.28 × (Q(d) − P(d)))`. Otherwise it accepts a valid proposal. A rejection draws from the same positive residual as saved. This still changes the distribution.
+
+The original 502 kept every proposal with positive target probability. When the draft assigned all its probability to one token, the verifier could never choose an alternative, even when it assigned substantial probability to one. For example, with P(d) = 0.789 and Q(d) = 1, the corrected rule accepts about 93% of those proposals. Each decision uses the probabilities for that token. It does not inspect or truncate repeated text.
+
+The 502 kit also sets `--reasoning-history current` so old thinking blocks cannot keep reintroducing a plan from an earlier task. Public turns and tool results stay available. For direct launches, use the same [history option](../configuration/sampling.md) to match the kit. The model can still repeat itself, especially if a client includes repeated paragraphs in visible messages.
 
 Greedy and explicitly seeded requests bypass the modified acceptance rule. The window policy, selected draft and generated prefix can still influence later computations. The verifier's probability probes describe P before the acceptance change. They cannot establish sampling equivalence.
 
@@ -62,7 +66,7 @@ The dashboard uses a rolling two-second rate. The server log records progress si
 
 These are exploratory measurements of the snapshots on one RTX 5060 Ti 16 GB at a 198 W power limit, using the same OrcaRouter Qwen4-35B-A3B NVFP4 pack. The agent runs used one active slot, int8 KV, a 9.5 GiB resident expert budget and 6,561 of 10,240 expert slots on GPU at startup. The engine adapted expert placement during each run. These trials used different generated continuations and were not interleaved ABBA runs.
 
-| Workload | Saved | Protected | 502 |
+| Workload | Saved | Protected | Original 502 |
 | --- | ---: | ---: | ---: |
 | 24-turn Claude Code and Pi replay, tok/s | 289.7 | 346.7 | 501.8 |
 | Matched 18-turn subset of the replay, tok/s | 299.6 | 352.2 | 387.4 |
@@ -83,7 +87,7 @@ The [quality suite](quality-suite.md) compares raw verifier scores on fixed pref
 
 A second diagnostic estimates the most probable token after integrating draft acceptance and rejection on fixed prefixes. It uses each build's proposal settings and checks the implementation against GPU draws. The Protected estimate used the equivalent serial sampler. This is a local first-choice comparison, distinct from scoring a completed answer.
 
-| First choice vs BF16 | Saved | Protected | 502 |
+| First choice vs BF16 | Saved | Protected | Original 502 |
 | --- | ---: | ---: | ---: |
 | Coding, 59,558 positions | 96.48% | 96.48% | 92.28% |
 | Reasoning, 10,732 positions | 95.96% | 96.04% | 93.57% |

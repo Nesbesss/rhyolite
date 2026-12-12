@@ -1,6 +1,6 @@
 # Rhyolite Benchmarks & Verification
 
-The 502 build peaked at **[823.75 tok/s on repeated text](docs/precision/rhyolite-samplers.md#repeated-word-burst)** and averaged **[466.4 tok/s over 68 Claude Code requests](docs/precision/rhyolite-samplers.md#live-claude-code-session)**.
+The original 502 build peaked at **[823.75 tok/s on repeated text](docs/precision/rhyolite-samplers.md#repeated-word-burst)** and averaged **[466.4 tok/s over 68 Claude Code requests](docs/precision/rhyolite-samplers.md#live-claude-code-session)**.
 
 For the newer saved, Protected and 502 trials, see [sampler measurements and quality checks](docs/precision/rhyolite-samplers.md). The original measurements below use the official model pack.
 

@@ -6,9 +6,9 @@ Run **Qwen4-35B-A3B** on one NVIDIA RTX 50-series GPU with up to 512K context. R
 
 [![Rhyolite 502 repeated-word peak. Greedy reached 823.75 tok/s and temperature 1 sampling reached 800.63 tok/s on an RTX 5060 Ti.](assets/rhyolite-peak.png)](docs/precision/rhyolite-samplers.md#repeated-word-burst)
 
-The fastest **823.75 tok/s** run decoded 1,024 repetitions in 1.2431 seconds. Across seven warmed runs, greedy decoding averaged **822.76 tok/s** and sampling at temperature 1 averaged **799.13 tok/s**. [Reproduce the burst test](docs/precision/rhyolite-samplers.md#repeated-word-burst).
+The original 502 build’s fastest **823.75 tok/s** run decoded 1,024 repetitions in 1.2431 seconds. Across seven warmed runs, greedy decoding averaged **822.76 tok/s** and sampling at temperature 1 averaged **799.13 tok/s**. [Reproduce the burst test](docs/precision/rhyolite-samplers.md#repeated-word-burst).
 
-## Claude Code on the 502 build
+## Claude Code on the original 502 build
 
 ![One Claude Code session on an RTX 5060 Ti. Average decode was 466.4 tok/s over 68 requests, with a fastest full reply of 596.3 tok/s and an estimated two-second peak of 614 tok/s.](assets/rhyolite-claude-code.png)
 
@@ -16,11 +16,13 @@ This session averaged **466.4 tok/s** across 937,404 decoded tokens, including r
 
 ## Choose a sampler
 
-| Build | How it samples | Agent checks passed |
+| Build | How it samples | Original pilot checks |
 | --- | --- | ---: |
 | **Saved** (default) | Preserves the target distribution. | 16/16 |
 | **Protected** | Keeps the top choice first on eligible rows and watches for repeated reasoning. | 16/16 |
-| **502** | Accepts more draft tokens. Can repeat text or miss tool calls. | 13/16 |
+| **502** | Favors the draft while allowing the verifier to reject an overconfident proposal. | 13/16 |
+
+**502 has changed since the pilot.** The current build corrects overconfident drafts and the kit keeps private reasoning for the current task. [How the fix works](docs/precision/rhyolite-samplers.md#what-changes-during-decoding).
 
 Both experiments change token probabilities. The checks come from a separate 24-turn Claude Code and Pi replay. In that replay, six repetitive turns accounted for 91.6% of the 502 build’s tokens. [Compare programming, math, agent checks and BF16 agreement](docs/precision/rhyolite-samplers.md#measured-pilot).
 
