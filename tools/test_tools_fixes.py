@@ -22,6 +22,7 @@ sys.path.insert(0, str(TOOLS))
 import check_benchmarks as cb  # noqa: E402
 import check_isa_isolation as isa  # noqa: E402
 import check_pdl_order as pdl  # noqa: E402
+import package_release as release  # noqa: E402
 import community_calibrate as cal  # noqa: E402
 import community_gate as gate  # noqa: E402
 import greedy_identity as gi  # noqa: E402
@@ -325,6 +326,36 @@ class TestPplGate(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertLess(elapsed, 5.0)
             (out_dir / "engine.log").unlink()  # fails on Windows if log handle leaked
+
+
+class TestRhyolitePackage(unittest.TestCase):
+    def test_release_contains_every_sampler_and_only_the_seed_profile(self):
+        for windows in (True, False):
+            with self.subTest(windows=windows), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                ext = ".exe" if windows else ""
+                required = release.EXECUTABLES + release.RHYOLITE_BINARIES
+                paths = [f"bin/{name}{ext}" for name in required]
+                for tree in release.TREES:
+                    (root / tree).mkdir(parents=True)
+                for name in [*paths, *release.FILES, *release.TOOLS, *release.RHYOLITE_FILES,
+                             "profiles/learned-502.prof", *release.RHYOLITE_LINUX, "serve/web/contours.svg",
+                             "serve/engine/repetition.py"]:
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                packed = {rel: exe for _, rel, exe in release.members(root, windows, rhyolite=True)}
+                for name in paths:
+                    self.assertTrue(packed[name])
+                self.assertIn("serve/engine/repetition.py", packed)
+                self.assertIn("serve/web/contours.svg", packed)
+                self.assertNotIn("profiles/learned-502.prof", packed)
+                self.assertEqual(packed.get("kit/rhyolite-serve.sh", False), not windows)
+                self.assertTrue(set(release.RHYOLITE_FILES).issubset(packed))
+                (root / paths[-1]).unlink()
+                with self.assertRaisesRegex(SystemExit, "is missing"):
+                    release.members(root, windows, rhyolite=True)
+                self.assertFalse(any("basalt-502" in rel for _, rel, _ in release.members(root, windows)))
 
 
 class TestPdlOrder(unittest.TestCase):

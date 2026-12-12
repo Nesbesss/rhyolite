@@ -69,14 +69,25 @@ jobs:
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DBUILD_TESTING=OFF
-          -DBASALT_MODELS=all
+          -DBASALT_MODELS=${{ contains(env.TAG, '-rhyolite.') && 'qwen4exp' || 'all' }}
+          -DRHYOLITE_SAMPLER=saved
           -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_arch }}
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
 
       - name: Build
-        run: cmake --build build -j "$(nproc)"
+        run: |
+          set -euo pipefail
+          if [[ "$TAG" == *-rhyolite.* ]]; then
+            cmake --build build --target basalt basalt-bench basalt-probe basalt-vision -j "$(nproc)"
+            for sampler in protected 502; do
+              cmake -S . -B build -DRHYOLITE_SAMPLER="$sampler"
+              cmake --build build --target basalt -j "$(nproc)"
+            done
+          else
+            cmake --build build -j "$(nproc)"
+          fi
 
       - name: Package
         run: python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist
@@ -107,7 +118,7 @@ jobs:
         run: |
           ls -l dist
           gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
-      - name: Publish a draft and announce it
+      - name: Publish the completed draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -115,4 +126,6 @@ jobs:
           draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
           if [ "$draft" != true ]; then echo "$TAG is already published; nothing to publish"; exit 0; fi
           gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
-          gh workflow run release-discord.yml --ref "$DEFAULT_BRANCH" -f tag="$TAG" --repo "$GITHUB_REPOSITORY"
+          if [[ "$TAG" != *-rhyolite.* ]]; then
+            gh workflow run release-discord.yml --ref "$DEFAULT_BRANCH" -f tag="$TAG" --repo "$GITHUB_REPOSITORY"
+          fi

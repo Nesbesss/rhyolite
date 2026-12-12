@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   announce:
+    if: ${{ !contains(github.event.release.tag_name || inputs.tag, '-rhyolite.') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Post to Discord

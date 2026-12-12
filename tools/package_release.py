@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Packs a built tree into the release archive: basalt-<tag>-<platform>.tar.gz (linux-*) or .zip (windows-*).
+"""Packs a built tree into a release archive (.tar.gz for linux-*, .zip for windows-*).
+
+Tags containing -rhyolite. include the three separate sampler binaries and the Rhyolite assets.
 
 Run from a tree that has been built (the executables are in bin/). The archive holds one top-level directory with the
 executables, the server and the Python files it imports, the expert profiles, draft vocabularies and bench fixtures,
@@ -24,20 +26,32 @@ FILES = ("requirements.txt", "LICENSE", "THIRD_PARTY_LICENSES", "README.md")
 TREES = ("serve", "data/profiles", "data/draft-vocab", "data/bench", "docs")
 SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
 SKIP_SUFFIXES = (".pyc",)
+RHYOLITE_BINARIES = ("basalt-protected", "basalt-502")
+RHYOLITE_FILES = ("BENCHMARKS.md", "TUNING.md", "profiles/qwen4-35b-a3b-rtx5060ti.prof",
+                  "assets/rhyolite-banner.png", "assets/rhyolite-claude-code.png", "assets/rhyolite-peak.png")
+
+RHYOLITE_LINUX = ("kit/rhyolite-serve.sh", "kit/install-tuning.sh", "kit/99-rhyolite-limits.conf",
+                  "kit/99-rhyolite-sysctl.conf", "kit/nvme-keepawake.py", "kit/nvme-keepawake.service",
+                  "kit/rtx-blackwell-tune.env.example", "kit/rtx-blackwell-tune.py", "kit/rtx-blackwell-tune.service")
 
 
-def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
+def members(root: Path, windows: bool, *, rhyolite: bool = False) -> list[tuple[Path, str, bool]]:
     """(source, archive path inside the top directory, executable) for every file, in a fixed order."""
     out: list[tuple[Path, str, bool]] = []
-    for name in EXECUTABLES:
+    for name in EXECUTABLES + (RHYOLITE_BINARIES if rhyolite else ()):
         rel = f"bin/{name}{'.exe' if windows else ''}"
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing; build first")
         out.append((root / rel, rel, True))
-    for rel in FILES + TOOLS:
+    files = FILES + TOOLS
+    if rhyolite:
+        files += RHYOLITE_FILES  # explicit seed only, never learned profiles from the build host
+        if not windows:
+            files += RHYOLITE_LINUX
+    for rel in files:
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing")
-        out.append((root / rel, rel, False))
+        out.append((root / rel, rel, rel in RHYOLITE_LINUX and rel.endswith((".sh", ".py"))))
     for tree in TREES:
         base = root / tree
         if not base.is_dir():
@@ -67,10 +81,12 @@ def main() -> int:
     if not version or a.tag[1:].split("-")[0] != version.group(1):
         sys.exit(f"package_release: tag {a.tag} does not match the CMakeLists version {version and version.group(1)}")
     windows = a.platform.startswith("windows")
-    top = f"basalt-{a.tag}-{a.platform}"
+    rhyolite = "-rhyolite." in a.tag
+    product = "rhyolite" if rhyolite else "basalt"
+    top = f"{product}-{a.tag}-{a.platform}"
     a.out.mkdir(parents=True, exist_ok=True)
     path = a.out / (top + (".zip" if windows else ".tar.gz"))
-    files = members(a.root.resolve(), windows)
+    files = members(a.root.resolve(), windows, rhyolite=rhyolite)
     if windows:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
             for src, rel, _ in files:

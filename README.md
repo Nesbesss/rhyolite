@@ -12,7 +12,7 @@ The fastest **823.75 tok/s** run decoded 1,024 repetitions in 1.2431 seconds. Ac
 
 ![One Claude Code session on an RTX 5060 Ti. Average decode was 466.4 tok/s over 68 requests, with a fastest full reply of 596.3 tok/s and an estimated two-second peak of 614 tok/s.](assets/rhyolite-claude-code.png)
 
-This session averaged **466.4 tok/s** across 937,404 decoded tokens, including reasoning. Giving each request equal weight yields **391.5 tok/s**. Long replies drove most of the throughput. The largest prompt contained 447,019 tokens. See the [context breakdown and timing method](docs/precision/rhyolite-samplers.md#live-claude-code-session) for the full sample.
+This session averaged **466.4 tok/s** across 937,404 decoded tokens, including reasoning. Giving each request equal weight yields **391.5 tok/s**. The original 502 sampler sometimes repeated whole paragraphs. Those tokens count here and inflate the apparent speed of useful work. The largest prompt contained 447,019 tokens. See the [context breakdown and timing method](docs/precision/rhyolite-samplers.md#live-claude-code-session) for the full sample.
 
 ## Choose a sampler
 
@@ -20,7 +20,7 @@ This session averaged **466.4 tok/s** across 937,404 decoded tokens, including r
 | --- | --- | ---: |
 | **Saved** (default) | Preserves the target distribution. | 16/16 |
 | **Protected** | Keeps the top choice first on eligible rows and watches for repeated reasoning. | 16/16 |
-| **502** | Accepts more draft tokens. Can repeat text or miss tool calls. | 13/16 |
+| **502** | Accepts more draft tokens. Can repeat text or miss tool calls. | 13/16 before loop protection |
 
 Both experiments change token probabilities. The checks come from a separate 24-turn Claude Code and Pi replay. In that replay, six repetitive turns accounted for 91.6% of the 502 build’s tokens. [Compare programming, math, agent checks and BF16 agreement](docs/precision/rhyolite-samplers.md#measured-pilot).
 
@@ -67,6 +67,9 @@ The official pack's earlier raw top-token agreement with BF16 was 94.4% overall,
 ## Quick Start (3 Steps)
 
 ### 1. Download & Build
+
+[GitHub releases](https://github.com/Nesbesss/rhyolite/releases) package all three Qwen4 samplers. On Linux, extract the archive, enter its directory and skip to step 2. To build from source, run
+
 ```bash
 git clone https://github.com/Nesbesss/rhyolite.git
 cd rhyolite
@@ -87,7 +90,7 @@ hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir m
 ```
 For an experimental binary, add the same `--sampler protected` or `--sampler 502` to the launch command. Omit it to use the saved build. See [the sampler guide](docs/precision/rhyolite-samplers.md) for native CMake builds and tests.
 
-Open **`http://127.0.0.1:8080`** in your browser to chat, or point any OpenAI- or Anthropic-compatible app at **`http://127.0.0.1:8080/v1`**.
+Open **`http://127.0.0.1:8080`** in your browser for the live decode dashboard, or point any OpenAI- or Anthropic-compatible app at **`http://127.0.0.1:8080/v1`**.
 
 - **Have extra RAM?** Add `--ram-mode max` to keep more of the model in RAM (+9.5 GB RAM) for a few extra percent speed.
 - **Want the full GPU & SSD speed tuning?** Follow **[TUNING.md](TUNING.md)** (includes [`kit/install-tuning.sh`](kit/install-tuning.sh)).
