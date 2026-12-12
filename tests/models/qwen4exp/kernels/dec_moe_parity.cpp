@@ -445,14 +445,30 @@ void single_plan(int layer, K::DmRouteArgs a, int32_t* ids, int n_slots, const v
                                         t, ng, ne, use_packed ? "packed" : "grouped", us, ng * a.blob / (1000. * us));
                         }
                     }
-                    if (r == 2) {   // first token repeated in the last position, all tokens sharing the same eight experts
+                    if (r == 2) {   // all tokens share eight experts, so rotating the rows leaves the plan unchanged
                         if (t == 1) first = val;
-                        packed_bad += std::memcmp(val.data(), first.data(), first.size() * 4) != 0;
+                        const size_t stride = bytes / t, row = first.size();
+                        packed_bad += std::memcmp(val.data(), first.data(), row * sizeof(float)) != 0;
                         ++packed_checks;
-                        if (t == 8) {
-                            packed_bad += std::memcmp(val.data() + 7 * 8 * H, first.data(), first.size() * 4) != 0;
+                        if (t == 8) {   // the last token also repeats the first
+                            packed_bad += std::memcmp(val.data() + 7 * row, first.data(), row * sizeof(float)) != 0;
                             ++packed_checks;
                         }
+                        auto rotated = act;
+                        for (int shift = 1; shift < t; ++shift) {
+                            std::rotate(rotated.begin(), rotated.end() - stride, rotated.end());
+                            ck(cudaMemcpyAsync(a.xq, rotated.data(), bytes, cudaMemcpyHostToDevice, s), "rotate input rows");
+                            ck(cudaMemsetAsync(out, 0x7d, bytes_out, s), "clear rotated output");
+                            K::dec_moe_nvfp4(L, a.plan, a.xq, scratch, out, n, s);
+                            ck(cudaStreamSynchronize(s), "rotated launch");
+                            const auto moved = down(out, val.size());
+                            for (int i = 0; i < t; ++i) {
+                                const float* dst = moved.data() + (i + shift) % t * row;
+                                packed_bad += std::memcmp(dst, val.data() + i * row, row * sizeof(float)) != 0;
+                                ++packed_checks;
+                            }
+                        }
+                        if (t > 1) ck(cudaMemcpy(a.xq, act.data(), bytes, cudaMemcpyHostToDevice), "restore input rows");
                     }
                 }
                 K::DmRouteArgs pub = a;
