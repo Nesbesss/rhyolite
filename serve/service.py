@@ -5,6 +5,7 @@ import collections
 import contextlib
 import ctypes
 import inspect
+import secrets
 import subprocess
 import threading
 import time
@@ -14,6 +15,7 @@ from typing import Iterator
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
+from serve.engine.repetition import RepeatedBlock, repeated_prose
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, ends_in_a_quote, forced_call,
@@ -1829,6 +1831,13 @@ class Service:
                     closed_early = False                # the thinking was already closed once
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
+                    # Only the 502 engine opts in. Other samplers and deterministic requests retain their policy.
+                    info = getattr(self.engine, "info", None) or {}
+                    guard_cycles = (self.thinking_loop_tokens and "sampler-502" in str(info.get("lossy", "")).split(",")
+                                    and (sampling or {}).get("seed") is None and (sampling or {}).get("temperature") != 0)
+                    guard_prose = guard_cycles and not forced_now and not force and (
+                        not has_grammar or sampling[GRAMMAR_KEY].get("kind") in ("text", "tools"))
+                    cycles = prose = None
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     for ev in opening:
@@ -1859,7 +1868,8 @@ class Service:
                         n_pass0 = n
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
-                        looped = False                  # the wrap is for a repeated token, not the budget
+                        looped = False                  # the wrap is for repetition, not the budget
+                        period = cycle_at = 0
                         reopened = False                # the wrap is for a second thinking block: write a forced call
                         asked = False                   # the wrap is the client's answer now
                         drained = False                 # the pass ran to the engine's DONE
@@ -1972,6 +1982,32 @@ class Service:
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
                                     break
+                                if guard_cycles:
+                                    if state0 != "reasoning" or parser.state != "reasoning":
+                                        cycles = None
+                                    elif not period:
+                                        if cycles is None:
+                                            cycles = RepeatedBlock(self.thinking_loop_tokens)
+                                        period = cycles.observe(raw_ids, piece)
+                                        if period:
+                                            cycle_at = n
+                                    if period and parser.state == "reasoning" and not parser.buf and not detok.pending():
+                                        if soft is None or n - cycle_at >= WRAP_SOFT_MAX:
+                                            wrap = looped = True
+                                            break
+                                        soft.set()  # keep the live KV prefix, as for answer now
+                                if guard_prose:
+                                    if state0 != "content" or parser.state != "content":
+                                        prose = None     # no history across a tool call or reasoning boundary
+                                    else:
+                                        if prose is None:
+                                            prose = RepeatedBlock(self.thinking_loop_tokens)
+                                        lag = prose.observe(raw_ids, piece, prose=True)
+                                        if (lag and not parser.buf.strip("\n") and not detok.pending()
+                                                and not getattr(parser, "fence", None) and repeated_prose(raw_ids, lag, self.tok)):
+                                            print(f"[server] stopping repeated {lag}-token answer at token {n}", flush=True)
+                                            finish = "stop"
+                                            break
                                 if reopen_force:
                                     if any(ev.kind in ("tool_start", "tool_call")
                                            or (ev.kind == "content" and (ev.text or "").strip()) for ev in evs):
@@ -2081,7 +2117,8 @@ class Service:
                         if drained and soft is not None and soft.is_set() and n < max_new and not cancel.is_set():
                             if parser.state == "reasoning" and not parser.buf and not detok.pending():
                                 wrap = True
-                                asked = not over
+                                looped = bool(period)
+                                asked = not (over or looped)
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
                         if not (wrap or opens or ended_thinking or resumed or quoted) or cancel.is_set():
@@ -2123,6 +2160,11 @@ class Service:
                                 break                   # no room to answer: "length"
                             if asked:
                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
+                            elif looped and period:
+                                why = f"a {period}-token cycle" if period > 0 else "a recurring plan"
+                                print(f"[server] thinking repeated {why}, answering after {thinking_n} tokens", flush=True)
+                                # An explicit seed disables lossy draft acceptance for this recovery pass only.
+                                sampling = {**(sampling or {}), "seed": secrets.randbits(63)}
                             elif looped:
                                 print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
                             elif reopened:

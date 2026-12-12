@@ -39,6 +39,12 @@ Given a filtered target distribution P and a proposal distribution Q, the saved 
 
 Greedy and explicitly seeded requests bypass the modified acceptance rule. The window policy, selected draft and generated prefix can still influence later computations. The verifier's probability probes describe P before the acceptance change. They cannot establish sampling equivalence.
 
+## Repetition handling in 502
+
+The original 502 source snapshot and its benchmark scores predate these safeguards. The integrated build checks only the reply currently being generated. A detected reasoning loop switches the request to ordinary target draws. If the text keeps cycling, the server closes reasoning at a clean token boundary and gives the model the remaining budget to answer. A recurring plan with small edits can also trigger recovery.
+
+The server also stops a visible multi-line paragraph repeated verbatim. It cannot retract text already streamed. This last resort may end an intentionally repetitive paragraph request early. It skips fenced code, tool arguments, structured outputs, explicit seeds and greedy requests. Set `--thinking-loop-tokens 0` to turn off the server checks. This leaves the engine's draft fallback in place.
+
 ## Live Claude Code session
 
 A single Claude Code session on the 502 snapshot used an RTX 5060 Ti 16 GB and the OrcaRouter Qwen4-35B-A3B NVFP4 pack. The first 103 completed server requests included one startup check and 34 known synthetic test requests. Removing those left all 68 user requests, including short calls and replies that reached a token limit. No prompt or response text was used to score this session.
@@ -54,7 +60,7 @@ A single Claude Code session on the 502 snapshot used an RTX 5060 Ti 16 GB and t
 
 K means 1,000 tokens. The engine decoded 937,404 tokens in 2,009.8 seconds. The server reported 937,948 output tokens, including 16 tokens it inserted each time 34 requests reached their reasoning budget. The pooled rate excludes those inserted tokens, prefill, tool execution, client overhead and idle time. Per-band rates use the rounded speeds logged for each reply. A separate GPU validation job ran during part of this session.
 
-Giving each request equal weight yields a mean of 391.5 tok/s, a median of 420.6 and a 95th percentile of 560.6. Twelve requests averaged at least 500 tok/s. The 28 replies shorter than 1,000 tokens pooled 300.1 tok/s. The 40 longer replies pooled 469.8 tok/s. The 34 replies that hit the thinking budget accounted for 90.6% of decoded tokens. The logs measure throughput and cannot establish correctness.
+Giving each request equal weight yields a mean of 391.5 tok/s, a median of 420.6 and a 95th percentile of 560.6. Twelve requests averaged at least 500 tok/s. The 28 replies shorter than 1,000 tokens pooled 300.1 tok/s. The 40 longer replies pooled 469.8 tok/s. The 34 replies that hit the thinking budget accounted for 90.6% of decoded tokens. A later inspection found loops in the original sampler’s reasoning. Repeated tokens are included in these speeds. The sample measures decoder throughput and cannot establish correctness or useful work per second.
 
 The dashboard uses a rolling two-second rate. The server log records progress since the first token. To estimate short bursts, divide the change in generated tokens by the change in elapsed time between adjacent progress entries 1.8 to 2.2 seconds apart. Elapsed time is the cumulative count divided by the logged cumulative rate. Rounding and sampling times affect these estimates. At 19,203 prompt tokens a reply averaged 596.3 tok/s and briefly reached about 614. At 272,733 it averaged 511.0 and briefly reached about 543.
 

@@ -3253,6 +3253,70 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
         self.assertEqual(len(self.engine.prompts), 1)
 
+    def test_502_persistent_cycle_wraps_at_a_clean_boundary(self):
+        from serve.service import REASONING_CLOSE
+        self.engine.info = {"lossy": "another,sampler-502"}
+        block = "This is the same plan again. I will write a window. "
+        self.engine.THOUGHT = block * 30
+        self.engine.ANSWER = block * 12     # the safeguard is confined to thinking
+        calls = []
+        generate = self.engine.generate
+
+        def record(ids, cap, sampling, cancel, **kw):
+            calls.append(dict(sampling or {}))
+            yield from generate(ids, cap, sampling, cancel, **kw)
+
+        self.engine.generate = record
+        code, b = self.openai(max_tokens=3000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        n = len(block) + 256
+        n = (n + 7) // 8 * 8
+        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:n] + REASONING_CLOSE.split("</think>")[0])
+        self.assertEqual(msg["content"], self.engine.ANSWER)
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0].get("seed"))
+        self.assertIsInstance(calls[1].get("seed"), int)
+
+    def test_502_cycle_guard_leaves_other_draws_and_fenced_code_alone(self):
+        loop = "I can see the same sentence repeated. " * 18
+        for lossy, opts, text in [
+            ("", {}, loop), ("sampler-protected", {}, loop), ("sampler-502", {"seed": 0}, loop),
+            ("sampler-502", {"temperature": 0}, loop),
+            ("sampler-502", {}, "```text\n" + loop + "\n```\nDone"),
+            ("sampler-502", {}, loop[:240] + "A new conclusion."),
+        ]:
+            with self.subTest(lossy=lossy, opts=opts):
+                self.engine.info = {"lossy": lossy}
+                self.engine.THOUGHT = text
+                code, b = self.openai(max_tokens=2000, **opts)
+                self.assertEqual(code, 200, b)
+                self.assertEqual(b["choices"][0]["message"]["reasoning_content"], text)
+        self.svc.thinking_loop_tokens = 0
+        self.engine.THOUGHT = loop
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], loop)
+
+    def test_502_persistent_paragraph_stops_only_in_answer_prose(self):
+        self.engine.info = {"lossy": "sampler-502"}
+        block = "This code has a single window and loads every image from the same directory.\n\n"
+        for text, stop in [(block * 15, True), (block * 3, False), ("```text\n" + block * 15 + "```", False),
+                           ("red green blue " * 90, False), ("| label | value |\n" * 50, False)]:
+            with self.subTest(stop=stop, length=len(text)):
+                self.engine.ANSWER = text
+                code, b = self.openai(max_tokens=3000)
+                self.assertEqual(code, 200, b)
+                answer = b["choices"][0]["message"]["content"]
+                if stop:
+                    self.assertGreaterEqual(len(answer), len(block) * 4)
+                    self.assertLess(len(answer), len(block) * 6)
+                    self.assertTrue(text.startswith(answer))
+                    self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+                else:
+                    self.assertEqual(answer, text)
+
     def test_a_looped_thinking_that_fills_the_cap_is_length(self):
         """No room left after the end of the thinking: finish_reason stays "length"."""
         self.svc.answer_room = 0
