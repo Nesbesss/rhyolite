@@ -1387,6 +1387,10 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     for (Slot& s : slots)
         if (s.device == device && s.stream == stream) slot = &s;
     if (slot == nullptr) {
+        // Resolve the no-scratch fallback while the device still has room for its code. With lazy
+        // module loading, a failed growth must not be the first call that needs to load this kernel.
+        cudaFuncAttributes fa{};
+        if (cudaFuncGetAttributes(&fa, sampler_one_block_kernel) != cudaSuccess) (void) cudaGetLastError();
         slots.push_back({device, stream, nullptr, 0, 0, nullptr});
         slot = &slots.back();
     }
