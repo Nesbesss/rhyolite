@@ -250,13 +250,14 @@ double time_us(cudaStream_t s, int iters, const std::function<void()>& f) {
 }
 
 // Decode NVFP4 nibbles and the Q8_1 bytes directly. Accumulate in double with the matrix scale last.
-double gate_dot(const uint8_t* expert, const K::NativeExpertLayout& L, int side, int row, const uint8_t* act) {
+double nvfp4_dot(const uint8_t* expert, const K::NativeExpertLayout& L, int side, int row, const uint8_t* act) {
     constexpr int codes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
-    const uint8_t* w = expert + (side ? L.up_off : 0) + row * L.gu_row;
+    const uint8_t* w = side == 2 ? expert + L.down_off + row * L.d_row
+                                 : expert + (side ? L.up_off : 0) + row * L.gu_row;
     float scale;
     std::memcpy(&scale, expert + L.bytes - 16 + 4 * side, 4);
     double sum = 0;
-    for (int i = 0; i < 2048; i += 16) {
+    for (int i = 0; i < (side == 2 ? 512 : 2048); i += 16) {
         const uint8_t* b = w + (i / 64) * 36;
         const int part = i / 16 % 4;
         const int v = b[part] & 127, e = v / 8;
@@ -362,6 +363,8 @@ void single_plan(int layer, K::DmRouteArgs a, int32_t* ids, int n_slots, const v
                     ck(cudaStreamSynchronize(s), "grouped reference");
                     const auto ref = down(out, n * H);
                     const auto ref_gu = down((float*) scratch, 2 * n * 512);
+                    auto* hidden = (uint8_t*) ((float*) scratch + 3 * n * 512);
+                    const auto ref_h = down(hidden, ne * 576);
 
                     auto packed = a;
                     packed.mode = 3;
@@ -373,22 +376,39 @@ void single_plan(int layer, K::DmRouteArgs a, int32_t* ids, int n_slots, const v
                     ck(cudaStreamSynchronize(s), "packed launch");
                     const auto val = down(out, n * H);
                     const auto gu = down((float*) scratch, 2 * n * 512);
+                    const auto hq = down(hidden, ne * 576);
                     const auto act = down((uint8_t*) a.xq, bytes);
                     ck(cudaMemcpy(&got, a.plan, sizeof got, cudaMemcpyDeviceToHost), "packed plan");
                     packed_bad += std::memcmp(&got, &expected, sizeof got) != 0;
                     packed_bad += std::memcmp(val.data(), ref.data(), bytes_out) != 0;
                     packed_checks += 2;
-                    for (int tok = 0; tok < t; ++tok) {
-                        const uint8_t* p = act.data() + tok * 2304;
-                        for (int b = 0; b < 64; ++b) {
-                            const uint8_t* z = q.data() + (tok * 64 + b) * 36;
+                    auto compare_q8 = [&](const uint8_t* p, const uint8_t* plain, int width) {
+                        for (int b = 0; b < width / 32; ++b) {
+                            const uint8_t* z = plain + b * 36;
                             uint16_t h;
                             std::memcpy(&h, z, 2);
                             const float d = K::f32_from_f16(h);
-                            packed_bad += std::memcmp(&d, p + 2048 + b * 4, 4) != 0;
+                            packed_bad += std::memcmp(&d, p + width + b * 4, 4) != 0;
                             for (int k = 0; k < 32; ++k)
                                 packed_bad += z[4 + k] != p[b * 32 + (k / 16) * 16 + 2 * (k % 8) + k / 8 % 2];
                             packed_checks += 33;
+                        }
+                    };
+                    for (int tok = 0; tok < t; ++tok)
+                        compare_q8(act.data() + tok * 2304, q.data() + tok * 2304, 2048);
+                    for (int j = 0; j < ne; ++j)
+                        compare_q8(hq.data() + j * 576, ref_h.data() + j * 576, 512);
+                    for (int g = 0; g < ng; ++g) {
+                        const size_t off = expected.ptr[g] - (unsigned long long) a.cache_base;
+                        for (int j = expected.start[g]; j < expected.start[g + 1]; ++j) {
+                            for (int row = (j * 47 + r * 71) % 128; row < H; row += 128) {
+                                const double y = nvfp4_dot(blobs.data() + off, L, 2, row, ref_h.data() + j * 576);
+                                const double err = std::fabs(val[expected.dst[j] * H + row] - y);
+                                if (!(err <= 2e-4 * (1.0 + std::fabs(y)))) ++g_fail;
+                                max_abs = std::max(max_abs, err);
+                                max_rel = std::max(max_rel, err / std::max(1e-8, std::fabs(y)));
+                                ++ref_checks;
+                            }
                         }
                     }
                     for (int side : {0, 1}) {
@@ -401,7 +421,7 @@ void single_plan(int layer, K::DmRouteArgs a, int32_t* ids, int n_slots, const v
                             const size_t off = expected.ptr[g] - (unsigned long long) a.cache_base;
                             for (int j = expected.start[g]; j < expected.start[g + 1]; ++j) {
                                 for (int row = (j * 23 + r * 13 + side) % 64; row < 512; row += 64) {
-                                    const double y = gate_dot(blobs.data() + off, L, side, row, q.data() + 2304 * expected.tok[j]);
+                                    const double y = nvfp4_dot(blobs.data() + off, L, side, row, q.data() + 2304 * expected.tok[j]);
                                     const double err = std::fabs(gu[pos + j * 512 + row] - y);
                                     if (!(err <= 2e-4 * (1.0 + std::fabs(y)))) ++g_fail;
                                     max_abs = std::max(max_abs, err);
@@ -471,7 +491,7 @@ void single_plan(int layer, K::DmRouteArgs a, int32_t* ids, int n_slots, const v
     if (L.gu_type == 40) {
         report("packed NVFP4 vs grouped, T=1..8", layer, packed_bad, packed_checks);
         if (!packed_checks || !ref_checks) ++g_fail;
-        std::printf("  packed gate/up vs double: %zu rows, max_abs %.5g, max_rel %.5g\n", ref_checks, max_abs, max_rel);
+        std::printf("  packed projections vs double: %zu rows, max_abs %.5g, max_rel %.5g\n", ref_checks, max_abs, max_rel);
     }
     cudaFree(off); cudaFree(misses); cudaFree(slots);
 }
