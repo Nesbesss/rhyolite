@@ -1247,12 +1247,12 @@ int drawn_parity() {
 #if defined(RHYOLITE_SAMPLER_502)
     // A point proposal must sometimes yield to the other target token, even with no mass outside P.
     // In the last two rows Q lies outside P. A draft with p=0 or q=0 must draw from the residual P.
-    constexpr double p0 = 0.789;
+    constexpr double p0 = 0.78901755;
     constexpr int point_rows = rows - 2;
     constexpr uint32_t keep_stream = 2u;  // kPhiloxKeep
     basalt::kernels::SamplerParams p;
     p.top_k = 2; p.top_p = 1.f; p.draw_drafts = true;
-    p.seed = 99; p.counter = 24569;  // includes a keep draw above 0.9999 and one below 0.03
+    p.seed = 42345163; p.counter = 217488;  // row 2 draws 0.9665975 on the keep stream
     p.q_ids = dq; p.q_p = dqp; p.q_n = Q; p.drafts = dd; p.n_drawn = rows;
     std::vector<int> dr(rows, top[0]), want(rows), out(rows);
     dr[point_rows] = top[2];
@@ -1274,7 +1274,7 @@ int drawn_parity() {
         basalt::kernels::sample_tokens_split(split, dl, rows, vocab, nullptr, 0, p, dout, nullptr, 0, nullptr, nullptr);
         check(cudaMemcpy(out.data(), dout, rows * sizeof(int), cudaMemcpyDeviceToHost), "point out");
         const int kept = (int) std::count(out.begin(), out.begin() + point_rows, top[0]);
-        const bool ok = out == want && kept > 0 && kept < point_rows &&
+        const bool ok = out == want && out[2] == top[1] && kept > 0 && kept < point_rows &&
                         out[point_rows] != dr[point_rows] && out[point_rows + 1] != dr[point_rows + 1];
         std::printf("drawn: point proposal split %d kept %d/%d, two ineligible drafts%s\n",
                     split, kept, point_rows, ok ? "" : "  FAIL");
