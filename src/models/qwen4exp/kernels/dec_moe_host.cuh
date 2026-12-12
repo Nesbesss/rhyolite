@@ -43,11 +43,11 @@ void dec_moe_nvfp4(const NativeExpertLayout& L, const DmPlan* plan, const void* 
     float* gate = (float*) scratch;
     float* up = gate + cap * 512;
     auto* hq = (DmAct<512>*) (gate + 3 * cap * 512);
-    dm_nvfp4_gate_up<<<dim3(128, cap), 256, 0, s>>>(plan, (const DmAct<2048>*) rows, L, gate, up);
+    dm_nvfp4_gate_up<<<dim3(cap, 128), 256, 0, s>>>(plan, (const DmAct<2048>*) rows, L, gate, up);
     check("dec_moe_nvfp4/gu");
     launch_dependent(dm_nvfp4_swiglu, dim3(2 * cap), s, (const float*) gate, (const float*) up, plan, hq);
     check("dec_moe_nvfp4/swiglu");
-    launch_dependent(dm_nvfp4_down, dim3(64, cap), s, plan, (const DmAct<512>*) hq, L, out);
+    launch_dependent(dm_nvfp4_down, dim3(cap, 64), s, plan, (const DmAct<512>*) hq, L, out);
     check("dec_moe_nvfp4/down");
 }
 

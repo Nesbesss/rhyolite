@@ -145,38 +145,42 @@ __global__ void __launch_bounds__(256, 4) dm_nvfp4_gate_up(const DmPlan* plan, c
                                                           NativeExpertLayout layout, float* gate, float* up) {
     __shared__ __align__(128) uint8_t storage[8][32 * sizeof(block_nvfp4)];
     const int warp = threadIdx.x >> 5;
-    dm_nvfp4_row(plan, x, layout, gate, up, blockIdx.y, blockIdx.x * 8 + warp, threadIdx.x & 31, storage[warp]);
+    // Visit each expert's next tile in turn. Adjacent blocks then mix the common
+    // multi-token groups with short groups instead of leaving a tail of long tiles.
+    dm_nvfp4_row(plan, x, layout, gate, up, blockIdx.x, blockIdx.y * 8 + warp, threadIdx.x & 31, storage[warp]);
 }
 
 // Match swiglu_q8_1_entries_pdl_kernel's arithmetic. The packed down projection consumes
 // the same codes and half-rounded scales as q8_1_store, in the order used by dm_nvfp4_dot.
+__device__ __forceinline__ void dm_swiglu_tile(const float* gate, const float* up, DmAct<512>* hq,
+                                                int row, int end, unsigned block, unsigned tid) {
+    if (row >= end) return;
+    const int i = row * 512 + 256 * (block & 1) + tid;
+    const float g = gate[i];
+    dm_store(__fmul_rn(g / (1.0f + __expf(-g)), up[i]), hq, i);
+}
+
 __global__ void __launch_bounds__(256) dm_nvfp4_swiglu(const float* gate, const float* up, const DmPlan* plan,
                                                        DmAct<512>* hq) {
     pdl_trigger();
     const int row = plan->start[0] + (blockIdx.x >> 1);
     const int end = plan->start[plan->counts[0]];
     pdl_wait();
-    if (row >= end) return;
-    const int i = row * 512 + 256 * (blockIdx.x & 1) + threadIdx.x;
-    const float g = gate[i];
-    dm_store(__fmul_rn(g / (1.0f + __expf(-g)), up[i]), hq, i);
+    dm_swiglu_tile(gate, up, hq, row, end, blockIdx.x, threadIdx.x);
 }
 
 // The route plan and expert weights are ready before the gate/up launch. Give each warp
 // four adjacent rows and load their weights while SwiGLU finishes writing the activations.
-__global__ void __launch_bounds__(256, 4) dm_nvfp4_down(const DmPlan* plan, const DmAct<512>* hq,
-                                                       NativeExpertLayout layout, float* out) {
-    const int group = blockIdx.y;
+__device__ __forceinline__ void dm_down_rows(const DmPlan* plan, const DmAct<512>* hq, NativeExpertLayout layout,
+                                              float* out, int group, int first, int lane, uint8_t* tile) {
     if (group >= plan->counts[0]) return;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = lane & 7;
-    const int first = blockIdx.x * 32 + 4 * warp;
+    const int t = lane & 7;
     const int r = first + (lane >> 3);
     const auto base = plan->ptr[group];
     const auto* src = reinterpret_cast<const uint8_t*>(base + layout.down_off + first * 8 * sizeof(block_nvfp4));
     const float out_scale = expert_out_scale<40>(base, layout, 2);
-    __shared__ __align__(128) uint8_t storage[8][32 * sizeof(block_nvfp4)];
     DmCodes weights[4];
-    dm_load_weights(src, storage[warp], lane, weights, true);
+    dm_load_weights(src, tile, lane, weights, true);
     pdl_wait();
     pdl_launch_dependents();
     const int end = plan->start[group + 1];
@@ -208,6 +212,13 @@ __global__ void __launch_bounds__(256, 4) dm_nvfp4_down(const DmPlan* plan, cons
         if (e + 1 < end) dot.template operator()<2>();
         else dot.template operator()<1>();
     }
+}
+
+__global__ void __launch_bounds__(256, 4) dm_nvfp4_down(const DmPlan* plan, const DmAct<512>* hq,
+                                                       NativeExpertLayout layout, float* out) {
+    __shared__ __align__(128) uint8_t storage[8][32 * sizeof(block_nvfp4)];
+    const int warp = threadIdx.x >> 5;
+    dm_down_rows(plan, hq, layout, out, blockIdx.x, blockIdx.y * 32 + 4 * warp, threadIdx.x & 31, storage[warp]);
 }
 }  // namespace
 }  // namespace basalt::kernels
