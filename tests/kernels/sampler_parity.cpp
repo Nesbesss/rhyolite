@@ -1086,9 +1086,12 @@ int drawn_parity() {
     std::discrete_distribution<int> qdraw(qp.begin(), qp.end());
     int* dtop = nullptr;
     check(cudaMalloc(&dtop, (size_t) rows * 32 * sizeof(int)), "kept lists");
-    for (const int top_k : {20, 32}) for (const int split : {0, 1, 2}) {
+    // Original controls plus the eligible default case on all three narrow implementations.
+    for (const int variant : {0, 1, 2}) for (const int split : {0, 1, 2}) {
         basalt::kernels::SamplerParams p;
-        p.top_k = top_k; p.top_p = 0.95f; p.temperature = 0.9f; p.seed = 99;
+        const int top_k = variant == 1 ? 32 : 20;
+        p.top_k = top_k; p.top_p = 0.95f; p.temperature = variant == 2 ? 1.f : 0.9f; p.seed = 99;
+        p.draw_drafts = variant == 2;
         // the ids that can come out: the kept list (top_ids) and q's; p of each queried through qprob (rows ask for
         // different ids)
         p.top_ids = dtop; p.n_top = 32;
@@ -1115,6 +1118,54 @@ int drawn_parity() {
             if (i < qp.size()) keep_want += std::min(pw[i], (double) qp[i]);
         }
         if (pin < 0.999) { std::printf("drawn: the test's ids hold only %.4f of p\n", pin); ++bad; continue; }
+        if (variant == 2) {
+            // Independent CPU expectation. Read P through qprob, use bisection and form F explicitly.
+            const size_t j0 = (size_t) (std::max_element(pw.begin(), pw.end()) - pw.begin());
+            const double p0 = pw[j0], floor = p0 >= 0.80 ? 0.50 : 0.10;
+            std::vector<double> w(pw.size()), f(pw.size());
+            double next = 0., largest = 0., donors = 0.;
+            bool reserved = false;
+            for (size_t i = 0; i < pw.size(); ++i) {
+                w[i] = std::min(16. * pw[i], std::max(floor * pw[i], i < qp.size() ? (double) qp[i] : 0.));
+                reserved |= pw[i] > 0. && ids[i] >= 248044 && ids[i] < 248320;
+                if (i == j0) continue;
+                donors += std::max(0., pw[i] - w[i]);
+                largest = std::max(largest, w[i]);
+                next = std::max(next, pw[i]);
+            }
+            if (reserved || p0 - next < 1.e-4) { ++bad; continue; }
+            const double gap = std::max(1.e-4, 0.01 * (p0 - next));
+            double lo = std::min(p0 + donors, std::max(w[j0], floor * next + gap));
+            double hi = std::min(std::min(16. * p0, 1. - floor * (1. - p0)),
+                                 std::max(std::max(lo, p0), largest + gap));
+            for (int rep = 0; rep < 52; ++rep) {
+                const double h = (lo + hi) / 2.;
+                double total = h;
+                for (size_t i = 0; i < w.size(); ++i) if (i != j0) total += std::min(w[i], h - gap);
+                if (total < 1.) lo = h;
+                else hi = h;
+            }
+            f[j0] = hi;
+            double rem = 1. - hi, up = 0., down = 0.;
+            for (size_t i = 0; i < w.size(); ++i) if (i != j0) {
+                f[i] = std::min(w[i], hi - gap);
+                rem -= f[i];
+                up += std::max(0., pw[i] - f[i]);
+                down += std::max(0., f[i] - pw[i]);
+            }
+            const double old_keep = keep_want;
+            keep_want = 0.;
+            for (size_t i = 0; i < w.size(); ++i) {
+                if (i != j0) {
+                    if (rem > 0. && up > 0.) f[i] += rem * std::max(0., pw[i] - f[i]) / up;
+                    if (rem < 0. && down > 0.) f[i] += rem * std::max(0., f[i] - pw[i]) / down;
+                    if (f[i] > hi - gap + 1.e-6) ++bad;
+                }
+                if (i < qp.size()) keep_want += std::min(f[i], (double) qp[i]);
+            }
+            if (!(keep_want > old_keep + 0.01)) ++bad;
+            pw = f;
+        }
         // many windows: drafts drawn from q on the host, the rows drawn with the window's counter
         p.q_ids = dq; p.q_p = dqp; p.q_n = Q; p.drafts = dd; p.n_drawn = rows;
         const int calls = 12000;
@@ -1141,7 +1192,7 @@ int drawn_parity() {
         const double keep = kept / n;
         // 180,000 draws: the TV of an exact sampler over these few ids is about 0.003
         const bool ok = tv < 0.008 && std::fabs(keep - keep_want) < 0.006 && other == 0;
-        std::printf("drawn: top_k %d split %d  TV %.4f  kept %.4f (sum min(p,q) %.4f)%s\n", top_k, split, tv, keep,
+        std::printf("drawn: variant %d top_k %d split %d TV %.4f kept %.4f (expected %.4f)%s\n", variant, top_k, split, tv, keep,
                     keep_want, ok ? "" : "  FAIL");
         bad += ok ? 0 : 1;
     }

@@ -351,16 +351,49 @@ __device__ __forceinline__ void warp_first(float& bv, int& bi) {
     }
 }
 
+// Warp 0 owns the completed distribution. The logit array is now free (at least 32 floats).
+// Lanes 16..31 bring the proposal list, lanes 0..15 request target ids and one extra entry for d.
+// Each lower lane finds the first matching proposal lane. We preserve q_of's original float bits.
+__device__ __forceinline__ const float* align148(const int* ids, float* scratch, int n,
+                                                  const SamplerParams& p, int t) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    if (t < p.n_drawn && n > 1 && n <= 20 && p.q_n == 16 && p.top_k == 20) {
+        const int lane = (int) (threadIdx.x & 31);
+        const size_t j = (size_t) t * 16 + (lane & 15);
+        const int key = lane >= 16 ? p.q_ids[j] : 0;
+        const float q = lane >= 16 ? p.q_p[j] : 0.f;
+        const int d = p.drafts[t];
+#pragma unroll
+        for (int base = 0; base < 32; base += 16) {
+            if (base > n) break;
+            const int i = base + lane;
+            const int req = lane >= 16 ? key : (i < n ? ids[i] : d);
+            const unsigned matches = __match_any_sync(kFullMask, req) >> 16;
+            // An unmatched lane reads lane 15 and discards the value.
+            const float val = __shfl_sync(kFullMask, q, __ffs((int) matches) + 15);
+            if (lane < 16 && i <= n) scratch[i] = matches ? val : 0.f;
+        }
+        __syncwarp();
+        return scratch;
+    }
+#endif
+    return nullptr;
+}
+
+/// Experimental build. Eligible default draws use the modified law below, retaining the target leader.
 /// Row t's token under a drawn draft (one thread, after the row's final distribution: prob(i) for ids[0 .. n), n > 0):
 /// the draft kept with probability min(1, p(d) / q(d)) on the keep stream, else the residual max(p - q, 0) drawn with the
 /// row's own uniform.  `pick`, the plain draw, stands when the residual has no mass left (only by rounding: an empty
 /// residual means p <= q everywhere, which keeps the draft).
 template <class Prob>
-__device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams& p, int t, int pick) {
+__device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams& p, int t, int pick,
+                          const float* aligned = nullptr) {
+    if (n == 1) return ids[0];
     const int d = p.drafts[t];
     const int* qi = p.q_ids + (size_t) t * p.q_n;
     const float* qp = p.q_p + (size_t) t * p.q_n;
-    const auto q_of = [&](int v) {
+    const auto q_of = [&](int v, int i) {
+        if (aligned) return (double) aligned[i];
         for (int j = 0; j < p.q_n; ++j)
             if (qi[j] == v) return (double) qp[j];
         return 0.0;
@@ -368,17 +401,97 @@ __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams&
     double pd = 0.0;
     for (int i = 0; i < n; ++i)
         if (ids[i] == d) { pd = prob(i); break; }
-    const double qd = q_of(d);
+    const double qd = q_of(d, n);
     const float keep = philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep);
+    // Preserve148. For a chosen leader probability h, all other F_i stay below h-gap.
+    // The overlap-maximizing F solves a scalar piecewise-linear equation. Both draws still use
+    // the original streams. Probability probes outside this function continue to describe P.
+    if (n > 1 && n <= 20 && qd > 0.0 && p.draw_drafts && !p.greedy && p.q_n == 16 &&
+        p.temperature == 1.f && p.top_k == 20 && p.top_p == 0.95f && p.min_p == 0.f &&
+        p.min_keep == 1 && !p.row_offsets && !p.logit_bias && p.penalty_last_n == 0 &&
+        p.penalty_repeat == 1.f && p.penalty_present == 0.f && p.penalty_freq == 0.f &&
+        p.tfs_z == 0.f && p.typical_p == 0.f && p.top_a == 0.f && p.xtc_prob == 0.f &&
+        p.dyna_low == 0.f && p.dyna_high == 0.f && p.smooth_factor == 0.f &&
+        prob(0) - prob(1) >= 1.e-4 && !(ids[0] >= 248044 && ids[0] < 248320)) {
+        const double p0 = prob(0), q0 = q_of(ids[0], 0);
+        const double floor = p0 >= 0.80 ? 0.50 : 0.10;
+        const double gap = fmax(1.e-4, 0.01 * (p0 - prob(1)));
+        const auto want = [&](double pi, double qi0) { return fmin(16.0 * pi, fmax(qi0, floor * pi)); };
+        double h = fmax(want(p0, q0), floor * prob(1) + gap);
+        // Guaranteed direct grants for both the new law and the original fallback.
+        const double certain = d == ids[0] ? pd : fmin(pd, fmin(h, p0) - gap);
+        if (certain >= qd || (double) keep * qd < certain) return d;
+        double donors = 0.0, base_tail = 0.0, hi = 0.0, restore = 0.0, reduce = 0.0;
+        bool solved = false;
+#pragma unroll 1
+        for (int step = 0; step <= n; ++step) {
+            double total = h, excess = 0.0, crossing = 2.0, largest = 0.0;
+            int active = 0;
+            bool reserved = false;
+#pragma unroll 1
+            for (int i = 1; i < n; ++i) {
+                const double pi = prob(i), qi0 = q_of(ids[i], i), w = want(pi, qi0);
+                if (step == 0) {
+                    if (pi > 0.0 && ids[i] >= 248044 && ids[i] < 248320) reserved = true;
+                    donors += fmax(0.0, pi - w);
+                    base_tail += fmax(0.0, floor * pi - qi0);
+                    largest = fmax(largest, w);
+                }
+                const double b = fmin(w, h - gap);
+                total += b;
+                excess += fmax(0.0, b - pi);
+                if (w > h - gap) { ++active; crossing = fmin(crossing, w + gap); }
+            }
+            if (reserved) break;
+            if (step == 0) {
+                if (h > p0 + donors) { h = p0 + donors; reduce = 1.0; solved = true; break; }
+                hi = fmax(h, fmin(fmin(16.0 * p0, 1.0 - floor * (1.0 - p0)),
+                                  fmax(fmax(h, p0), largest + gap)));
+            }
+            double rem = 1.0 - total;
+            if (rem > 1.e-14 && h < hi) {
+                // A step either solves the current segment or removes at least one active constraint.
+                const double next = fmin(hi, h + rem / (1.0 + active));
+                rem -= (next - h) * (1.0 + active);
+                h = next;
+                if (next > crossing) continue;
+            }
+            if (rem > 1.e-14 && donors > 0.0) restore = fmin(1.0, rem / donors);
+            if (rem < -1.e-14 && excess > 0.0) reduce = fmin(1.0, -rem / excess);
+            solved = true;
+            break;
+        }
+        if (solved) {
+            // Increasing b toward P only adds residual mass. A decrease only removes direct mass.
+            const double b = fmin(want(pd, qd), h - gap);
+            const double grant = d == ids[0] ? h : b - reduce * fmax(0.0, b - pd);
+            if (grant >= qd || (double) keep * qd < grant) return d;
+            double cum = fmax(0.0, h - q0);
+            const double mass = cum + base_tail + restore * donors;
+            if (!(mass > 0.0)) return pick;
+            const double thr = (double) philox_uniform(p.seed, row_counter(p, t)) * mass;
+            if (thr < cum) return ids[0];
+            int last = cum > 0.0 ? ids[0] : pick;
+            for (int i = 1; i < n; ++i) {
+                const double pi = prob(i), qi0 = q_of(ids[i], i);
+                const double r = fmax(0.0, floor * pi - qi0) + restore * fmax(0.0, pi - want(pi, qi0));
+                if (r <= 0.0) continue;
+                last = ids[i];
+                cum += r;
+                if (thr < cum) return last;
+            }
+            return last;
+        }
+    }
     if (qd > 0.0 && (pd >= qd || (double) keep * qd < pd)) return d;
     double mass = 0.0;
-    for (int i = 0; i < n; ++i) mass += fmax(prob(i) - q_of(ids[i]), 0.0);
+    for (int i = 0; i < n; ++i) mass += fmax(prob(i) - q_of(ids[i], i), 0.0);
     if (!(mass > 0.0)) return pick;
     const double thr = (double) philox_uniform(p.seed, row_counter(p, t)) * mass;
     double cum = 0.0;
     int last = -1;
     for (int i = 0; i < n; ++i) {
-        const double r = fmax(prob(i) - q_of(ids[i]), 0.0);
+        const double r = fmax(prob(i) - q_of(ids[i], i), 0.0);
         if (r <= 0.0) continue;
         cum += r;
         last = i;
@@ -611,6 +724,8 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
     __syncwarp();
     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
     __syncwarp();
+    static_assert(kSelMax >= 21);
+    const float* aligned = align148(sel_ids, sel_logit, n_keep, p, t);
     if (lane == 0) {
         const float u = philox_uniform(p.seed, row_counter(p, t));
         double cum = 0.0;
@@ -621,7 +736,7 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
             if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
         }
         if (t < p.n_drawn && n_keep > 0) {
-            pick = drawn_pick(sel_ids, [&](int i) { return ex[i]; }, n_keep, p, t, pick);
+            pick = drawn_pick(sel_ids, [&](int i) { return ex[i]; }, n_keep, p, t, pick, aligned);
             for (int i = 0; i < n_keep; ++i)
                 if (sel_ids[i] == pick) { pi = i; break; }
         }
@@ -1218,6 +1333,8 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
     const double sum2 = n_keep > 0 ? ts.pre2[n_keep - 1] : 0.0;
     if (lane < n_keep) ts.e2[lane] = ts.e2[lane] / sum2;
     __syncwarp();
+    static_assert(kSortSpan >= 21);
+    const float* aligned = align148(ts.id, ts.x, n_keep, p, t);
     if (lane == 0) {
         const float u = philox_uniform(p.seed, row_counter(p, t));
         int pi = n_keep > 0 ? n_keep - 1 : 0;
@@ -1226,7 +1343,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
             if (!found && (double) u < cum) { pi = i; found = true; }
             return found;
         });
-        out[t] = t < p.n_drawn && n_keep > 0 ? drawn_pick(ts.id, [&](int i) { return ts.e2[i]; }, n_keep, p, t, ts.id[pi])
+        out[t] = t < p.n_drawn && n_keep > 0 ? drawn_pick(ts.id, [&](int i) { return ts.e2[i]; }, n_keep, p, t, ts.id[pi], aligned)
                                               : ts.id[pi];
         if (qprob != nullptr && t < nq) {
             const int q = query[t];

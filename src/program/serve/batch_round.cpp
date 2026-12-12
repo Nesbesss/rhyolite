@@ -1,3 +1,5 @@
+#include "guard167.hpp"
+#include "basalt/log.hpp"
 // src/program/serve/batch_round.cpp - the batch slots' rounds, for every model (docs/architecture/batching.md): each active slot's
 // window, the rows the windows share, the groups that run as one batch through the model's sessions, then each slot's
 // accepted drafts, grammar, logprobs, tokens out and next drafts.
@@ -109,6 +111,18 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.win[0] = sl.x;
     std::copy(w.from_sfx ? sl.sbuf : sl.dr, (w.from_sfx ? sl.sbuf : sl.dr) + (T - 1), w.win.begin() + 1);
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+    // This decision only applies to sampled draft verification in this slot.
+    // slot_set_sampling installs the next request's own sampling parameters.
+    static const int64_t cap167 = (int64_t) basalt::core::exp_flag("relax_limit", 0.);
+    if (!sp.greedy && sp.temperature > 0.f && sp.draw_drafts) {
+        const auto result167 = rhyolite_local::g167::classify(
+            sl.ids.data(), sl.ids.size(), sl.produced, cap167, sl.x);
+        if (result167 != rhyolite_local::g167::Trigger::none) {
+            sp.draw_drafts = false;
+            basalt::log::info("rhyolite", "normal target draws from token %lld (%s)",
+                (long long) sl.produced, rhyolite_local::g167::name(result167));
+        }
+    }
     bool grammar_added = false;
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
