@@ -4,6 +4,10 @@ Run **Qwen4-35B-A3B** on one NVIDIA RTX 50-series GPU with up to 512K context. R
 
 [Quick start](#quick-start-3-steps) · [Choose a sampler](#choose-a-sampler) · [Speed and quality](docs/precision/rhyolite-samplers.md) · [Tuning](TUNING.md)
 
+[![Rhyolite 502 repeated-word peak. Greedy reached 823.75 tok/s and temperature 1 sampling reached 800.63 tok/s on an RTX 5060 Ti.](assets/rhyolite-peak.png)](docs/precision/rhyolite-samplers.md#repeated-word-burst)
+
+The fastest **823.75 tok/s** run decoded 1,024 repetitions in 1.2431 seconds. Across seven warmed runs, greedy decoding averaged **822.76 tok/s** and sampling at temperature 1 averaged **799.13 tok/s**. [Reproduce the burst test](docs/precision/rhyolite-samplers.md#repeated-word-burst).
+
 ## Claude Code on the 502 build
 
 ![One Claude Code session on an RTX 5060 Ti. Average decode was 466.4 tok/s over 68 requests, with a fastest full reply of 596.3 tok/s and an estimated two-second peak of 614 tok/s.](assets/rhyolite-claude-code.png)
@@ -18,7 +22,7 @@ This session averaged **466.4 tok/s** across 937,404 decoded tokens, including r
 | **Protected** | Keeps the top choice first on eligible rows and watches for repeated reasoning. | 16/16 |
 | **502** | Accepts more draft tokens. Can repeat text or miss tool calls. | 13/16 |
 
-Both experiments change token probabilities. The checks come from a separate 24-turn Claude Code and Pi replay. In that replay, six repetitive turns accounted for 91.6% of the 502 build’s tokens. The **823.75 tok/s** peak came from a separate greedy test repeating a single word. [Compare programming, math, agent checks and BF16 agreement](docs/precision/rhyolite-samplers.md#measured-pilot).
+Both experiments change token probabilities. The checks come from a separate 24-turn Claude Code and Pi replay. In that replay, six repetitive turns accounted for 91.6% of the 502 build’s tokens. [Compare programming, math, agent checks and BF16 agreement](docs/precision/rhyolite-samplers.md#measured-pilot).
 
 <details>
 <summary>Earlier benchmarks with the official pack</summary>
