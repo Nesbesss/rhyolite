@@ -12,6 +12,7 @@ from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messag
 from serve.handler import serve
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
 from serve.models.qwen import Qwen
+from serve.models.qwen4 import Qwen4
 from serve.router import Router
 from serve.service import Service
 from serve.util.text import ByteTokenizer
@@ -56,6 +57,51 @@ def harness_body(effort, caps=None, preserve=False):
     if kwargs:
         body["chat_template_kwargs"] = kwargs
     return body
+
+
+class ReasoningHistory(unittest.TestCase):
+    def setUp(self):
+        tok = ByteTokenizer()
+        dialect = Qwen4()
+        self.svc = Service(MockEngine(tok, ""), tok, dialect.template(None), dialect=dialect)
+        self.messages = [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "STALE-THOUGHT"},
+                                              {"type": "text", "text": "visible answer"}]},
+            {"role": "user", "content": "second"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "ACTIVE-THOUGHT"},
+                                              {"type": "tool_use", "id": "tool1", "name": "lookup",
+                                               "input": {"name": "example"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool1",
+                                         "content": "lookup result"}]},
+        ]
+
+    def render(self, **req):
+        return self.svc.render_text(*anthropic_to_messages({"messages": self.messages, **req}))[0]
+
+    def test_preserve_current_task_including_tool_rounds(self):
+        original = self.render()
+        self.assertIn("STALE-THOUGHT", original)
+        self.svc.preserve_reasoning = False
+        current = self.render()
+        self.assertNotIn("STALE-THOUGHT", current)
+        for part in ("first", "visible answer", "second", "ACTIVE-THOUGHT", "lookup", "example", "lookup result"):
+            self.assertIn(part, current)
+        self.assertEqual(self.render(chat_template_kwargs={"preserve_reasoning": True}), original)
+        self.assertEqual(self.render(), current)
+
+    def test_explicit_setting_wins_in_both_protocols(self):
+        self.svc.preserve_reasoning = True
+        options = {"preserve_reasoning": False}
+        self.assertNotIn("STALE-THOUGHT", self.render(chat_template_kwargs=options))
+        msgs, tools, kw = openai_to_messages({"messages": HISTORY, "chat_template_kwargs": options})
+        self.assertNotIn("THOUGHT-ONE", self.svc.render_text(msgs, tools, kw)[0])
+        self.assertIn("THOUGHT-ONE", self.svc.render_text(msgs, tools, {})[0])
+
+    def test_invalid_options(self):
+        for options in ([], {"preserve_reasoning": "no"}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.render(chat_template_kwargs=options)
 
 
 class Caps(unittest.TestCase):

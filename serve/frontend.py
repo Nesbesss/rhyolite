@@ -152,6 +152,15 @@ def llama_budget(value) -> dict:
     return {"reasoning_effort": "max"} if value < 0 else budget_effort(value)
 
 
+def _template_options(req: dict) -> dict:
+    options = req.get("chat_template_kwargs")
+    if options is None:
+        return {}
+    if not isinstance(options, dict):
+        raise ValueError("chat_template_kwargs must be an object")
+    return options
+
+
 def preserve_kwargs(value) -> dict:
     """llama.cpp's chat_template_kwargs.preserve_reasoning: keep earlier turns' thinking in the prompt."""
     if value is None:
@@ -720,11 +729,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     # Responses-style "reasoning": {"effort": ...}, and last the level a reasoning_budget implies
     # (-1: the highest, N: as Anthropic's budget_tokens)
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
-    template_kw = req.get("chat_template_kwargs")
-    if template_kw is None:
-        template_kw = {}
-    elif not isinstance(template_kw, dict):
-        raise ValueError("chat_template_kwargs must be an object")
+    template_kw = _template_options(req)
     kwargs = {**llama_budget(req.get("reasoning_budget")),
               **effort_kwargs(req.get("reasoning_effort") or reasoning.get("effort"))}
     if reasoning.get("enabled") is False:                 # the generic off switch; true is the route's default
@@ -833,6 +838,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     elif thinking is None and not (req.get("reasoning_budget_tokens") or req.get("thinking_budget_tokens")) and not think_unasked:
         # opt-in thinking: short helper calls that ask for none would otherwise spend their tokens thinking
         kwargs["enable_thinking"] = False
+    kwargs.update(preserve_kwargs(_template_options(req).get("preserve_reasoning")))
     _order_chat_tool_results(messages)
     return _late_system_to_user(messages), tools, kwargs
 

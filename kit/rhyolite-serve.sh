@@ -107,8 +107,9 @@ if [ "$PLE_IN_RAM" = "1" ]; then
   PLE_FLAGS=(--ple-io ram)
 fi
 
-NET_FLAGS=(--host "$HOST" --port "$PORT")
-[ -n "$API_KEY_FILE" ] && NET_FLAGS+=(--api-key-file "$API_KEY_FILE")
+SERVE_FLAGS=(--host "$HOST" --port "$PORT")
+[ "$SAMPLER" = 502 ] && SERVE_FLAGS+=(--reasoning-history current)
+[ -n "$API_KEY_FILE" ] && SERVE_FLAGS+=(--api-key-file "$API_KEY_FILE")
 [ -n "$ALIAS" ] && set -- "$@" --alias "$ALIAS"
 
 # Shared engine settings. The binary supplies the sampler-specific draft temperature and threshold.
@@ -161,7 +162,7 @@ if nice -n -10 true 2>/dev/null; then
 fi
 
 exec "${COMMAND[@]}" \
-  "${NET_FLAGS[@]}" \
+  "${SERVE_FLAGS[@]}" \
   --max-context "$MAX_CTX" \
   --prefill "$PREFILL" \
   --kv int8 \

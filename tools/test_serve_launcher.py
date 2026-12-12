@@ -85,6 +85,10 @@ class SamplerKit(unittest.TestCase):
                 self.assertEqual((self.root / "bin" / f"rhyolite{suffix}").resolve(), binary)
                 launch = self.kit("rhyolite-serve", "--model", "m.basalt", *args)
                 self.assertEqual(launch[:3], [str(binary), "serve", "m.basalt"])
+                if name == "502":
+                    self.assertEqual(launch[launch.index("--reasoning-history") + 1], "current")
+                else:
+                    self.assertNotIn("--reasoning-history", launch)
                 profile = self.root / "profiles" / f"learned{suffix}.prof"
                 self.assertEqual(launch[launch.index("--expert-profile-save") + 1], str(profile))
                 self.assertEqual(profile.read_text(), "seed")
