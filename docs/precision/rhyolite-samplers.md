@@ -28,7 +28,7 @@ For a direct CMake build, set `-DBASALT_MODELS=qwen4exp` and `-DRHYOLITE_SAMPLER
 | Protected | `bin/basalt-protected` | 0.45 | 0.35 | [a4209e1](https://github.com/Nesbesss/rhyolite/tree/a4209e1e99496aaeb0aaea77c14adc7a8225364a) |
 | 502 | `bin/basalt-502` | 0.45 | 0.30 | [1795e92](https://github.com/Nesbesss/rhyolite/tree/1795e92ca16b9756f9fc513e196450555e4d3a46) |
 
-The table lists the current defaults. The original 502 snapshot used a draft temperature multiplier of 0.20 and a different acceptance rule. The speed and agreement figures labeled as original or pilot below apply to those snapshots. Use `main` for the integrated build options, automatic multipliers and separate binaries. The original snapshots took the multipliers through `dflash_temp_scale` and `cum_scale` at launch.
+The table lists current defaults. The original 502 snapshot used a draft temperature multiplier of 0.20 and a different acceptance rule. The pilot figures describe the linked snapshots, which took `dflash_temp_scale` and `cum_scale` at launch. When upgrading, remove old manual overrides to use the current build defaults.
 
 ## What changes during decoding
 
@@ -42,6 +42,20 @@ The original 502 kept every proposal with positive target probability. When the 
 The 502 kit also sets `--reasoning-history current` so old thinking blocks cannot keep reintroducing a plan from an earlier task. Public turns and tool results stay available. For direct launches, use the same [history option](../configuration/sampling.md) to match the kit. The model can still repeat itself, especially if a client includes repeated paragraphs in visible messages.
 
 Greedy and explicitly seeded requests bypass the modified acceptance rule. The window policy, selected draft and generated prefix can still influence later computations. The verifier's probability probes describe P before the acceptance change. They cannot establish sampling equivalence.
+
+## Corrected 502 replay
+
+On an RTX 5060 Ti 16 GB at 198 W, the revised 502 completed all **16 required checks** in a 24-turn coding replay using the OrcaRouter Qwen4-35B-A3B NVFP4 pack. The clients made 171 requests. An offline review of the generated reasoning found no long repeating blocks. The original pilot had six affected turns and passed 13 checks.
+
+| Client | Turns | Requests | Decoded tokens | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Claude Code | 12 | 83 | 67,442 | 321.2 |
+| Pi | 12 | 88 | 56,637 | 310.9 |
+| Combined | 24 | 171 | 124,079 | 316.4 |
+
+Each rate divides generated tokens, including reasoning, by total engine decode time. This was one unseeded run with one active slot, int8 KV and a 9.5 GiB resident expert budget. Runs can follow different paths and produce different amounts of code. The offline review checked reasoning blocks of at least 2,048 characters for more than 50% duplicate 128-character spans or any span seen at least 20 times. It ran after generation and had no effect on token selection.
+
+A separate calculation held the original pilot's 205,459 target and draft distributions fixed to isolate the acceptance rule. At 8,119 positions, the original rule put more than 99.9999% probability on one token while the target stayed below that threshold. The revised rule did so at zero of those positions. Using those same recorded proposals, first-choice agreement with BF16 went from 92.28% to 95.21% on coding and 93.57% to 95.38% on reasoning. This calculation uses the original draft temperature. It measures the acceptance change alone and does not score the full revised configuration.
 
 ## Live Claude Code session
 

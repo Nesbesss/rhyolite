@@ -22,9 +22,9 @@ This session averaged **466.4 tok/s** across 937,404 decoded tokens, including r
 | **Protected** | Keeps the top choice first on eligible rows and watches for repeated reasoning. | 16/16 |
 | **502** | Favors the draft while allowing the verifier to reject an overconfident proposal. | 13/16 |
 
-**502 has changed since the pilot.** The current build corrects overconfident drafts and the kit keeps private reasoning for the current task. [How the fix works](docs/precision/rhyolite-samplers.md#what-changes-during-decoding).
+**The corrected 502 passed 16/16 checks** on a fresh replay. Across 171 requests, Claude Code averaged **321.2 tok/s** and Pi **310.9 tok/s**. Offline analysis found no long repeating blocks in this run. [See the replay and timing method](docs/precision/rhyolite-samplers.md#corrected-502-replay).
 
-Both experiments change token probabilities. The checks come from a separate 24-turn Claude Code and Pi replay. In that replay, six repetitive turns accounted for 91.6% of the 502 build’s tokens. [Compare programming, math, agent checks and BF16 agreement](docs/precision/rhyolite-samplers.md#measured-pilot).
+Both experiments change token probabilities. In the original 24-turn pilot, six repetitive turns accounted for 91.6% of the 502 build’s tokens. [Compare programming, math, agent checks and BF16 agreement](docs/precision/rhyolite-samplers.md#measured-pilot).
 
 <details>
 <summary>Earlier benchmarks with the official pack</summary>
