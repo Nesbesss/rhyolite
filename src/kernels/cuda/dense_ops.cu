@@ -829,6 +829,66 @@ __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int st
     }
 }
 
+// Walk the pairs in one warp. Each lane owns one candidate. Shuffle the masses in
+// their original order to keep the serial sums used by the confidence and draw.
+__device__ __forceinline__ void candidate_walk16(const float* lp_rows, int stride, const int32_t* anchor,
+                                                  int n, const float* pairs, int32_t* ids, float* conf,
+                                                  const CandidateDraw& draw, const float* u_scale,
+                                                  const float* c_scale, int lane) {
+    constexpr unsigned mask = 0xffffu;
+    if (lane >= 16) return;
+    const float temp = draw.temperature;
+    const float inv_t = temp > 0.0f ? 1.0f / temp : 0.0f;
+    bool previous = *anchor >= 0;
+    int prev_k = 0;
+    for (int p = 0; p < n; ++p) {
+        const float* row = lp_rows + (size_t) p * stride;
+        const int cand = __float_as_int(row[2 + 2 * lane]);
+        const float v = previous && cand >= 0 ? pairs[((size_t) p * 16 + prev_k) * 16 + lane] : 0.0f;
+        const float sc = candidate_score(row, lane, v, p, u_scale, c_scale);
+        const bool valid = cand >= 0 && !isnan(sc);
+        if (draw.q_ids) draw.q_ids[(size_t) p * 16 + lane] = cand;
+        float highest = valid ? sc : -INFINITY;
+#pragma unroll
+        for (int j = 8; j; j >>= 1) highest = fmaxf(highest, __shfl_xor_sync(mask, highest, j));
+        // Keep the first maximum. An all-NaN row still selects its first valid token.
+        unsigned best_bits = __ballot_sync(mask, valid && sc == highest);
+        if (!best_bits) best_bits = __ballot_sync(mask, cand >= 0);
+        const int best = __ffs(best_bits) - 1;
+        const bool finite = isfinite(highest);
+        const float mass = finite && sc > -INFINITY ? expf(sc - highest) : 0.0f;
+        float z = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) z += __shfl_sync(mask, mass, j);
+        if (!finite) z = best >= 0 ? 1.0f : 0.0f;
+
+        int pick = best;
+        float prob = lane == best ? 1.0f : 0.0f;
+        if (temp > 0.0f && finite) {
+            const bool ok = valid && sc > -INFINITY;
+            const float w = ok ? (sc == highest ? 1.0f : expf((sc - highest) * inv_t)) : 0.0f;
+            float zt = 0.0f, cum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                zt += __shfl_sync(mask, w, j);
+                if (lane == j) cum = zt;
+            }
+            const float u = philox_uniform(draw.seed, (uint64_t) (draw.pos0 + p), kPhiloxDraft) * zt;
+            const unsigned take = __ballot_sync(mask, w > 0.0f && u < cum);
+            if (take) pick = __ffs(take) - 1;
+            if (zt > 0.0f) prob = w / zt;
+        }
+        if (draw.q_p) draw.q_p[(size_t) p * 16 + lane] = prob;
+        previous = pick >= 0;
+        prev_k = previous ? pick : 0;
+        const int selected = __shfl_sync(mask, cand, prev_k);
+        if (lane == 0) {
+            ids[p] = previous ? selected : 0;
+            conf[p] = z > 0.0f ? 1.0f / z : 0.0f;
+        }
+    }
+}
+
 // candidate_path_kernel's walk on one warp over the pair scores: the scores of a position after its predecessor, then
 // lane 0's pick
 __global__ void candidate_walk_kernel(const float* __restrict__ lp_rows, int stride, int top,
@@ -840,6 +900,10 @@ __global__ void candidate_walk_kernel(const float* __restrict__ lp_rows, int str
     __shared__ int32_t prev_s;
     __shared__ int prev_k;
     const int lane = threadIdx.x;
+    if (top == 16) {
+        candidate_walk16(lp_rows, stride, anchor, n, pairs, ids, conf, draw, u_scale, c_scale, lane);
+        return;
+    }
     if (lane == 0) { prev_s = *anchor; prev_k = 0; }
     __syncwarp();
     for (int p = 0; p < n; ++p) {
