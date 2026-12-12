@@ -1044,7 +1044,7 @@ int dist_loop() {
 
 }  // namespace
 
-// ---- drawn drafts (speculative sampling): rows that carry a draft drawn from a proposal q keep it by min(1, p / q), else
+// ---- drawn drafts (speculative sampling): by default, rows that carry a draft drawn from a proposal q keep it by min(1, p / q), else
 // draw the residual.  Over many draws each row's token must follow the row's own distribution p (what plain sampling
 // gives, read back through qprob), and the draft must be the token as often as sum min(p, q).  q is unlike p on purpose:
 // flatter over the top, and with mass on ids p does not keep (outside top_k) and a zero on one p keeps.
@@ -1115,6 +1115,21 @@ int drawn_parity() {
             if (i < qp.size()) keep_want += std::min(pw[i], (double) qp[i]);
         }
         if (pin < 0.999) { std::printf("drawn: the test's ids hold only %.4f of p\n", pin); ++bad; continue; }
+#if defined(RHYOLITE_SAMPLER_502)
+        // Each in-support proposal contributes its full q mass. Only the rejected mass draws from (p-q)+.
+        double residual = 0.0;
+        keep_want = 0.0;
+        for (size_t i = 0; i < pw.size(); ++i) {
+            const double q = i < qp.size() ? qp[i] : 0.0;
+            if (pw[i] > 0.0) keep_want += q;
+            residual += std::max(0.0, pw[i] - q);
+        }
+        for (size_t i = 0; i < pw.size(); ++i) {
+            const double q = i < qp.size() ? qp[i] : 0.0;
+            const double tail = residual > 0.0 ? std::max(0.0, pw[i] - q) / residual : pw[i];
+            pw[i] = (pw[i] > 0.0 ? q : 0.0) + (1.0 - keep_want) * tail;
+        }
+#endif
         // many windows: drafts drawn from q on the host, the rows drawn with the window's counter
         p.q_ids = dq; p.q_p = dqp; p.q_n = Q; p.drafts = dd; p.n_drawn = rows;
         const int calls = 12000;
@@ -1141,7 +1156,7 @@ int drawn_parity() {
         const double keep = kept / n;
         // 180,000 draws: the TV of an exact sampler over these few ids is about 0.003
         const bool ok = tv < 0.008 && std::fabs(keep - keep_want) < 0.006 && other == 0;
-        std::printf("drawn: top_k %d split %d  TV %.4f  kept %.4f (sum min(p,q) %.4f)%s\n", top_k, split, tv, keep,
+        std::printf("drawn: top_k %d split %d  TV %.4f  kept %.4f (expected %.4f)%s\n", top_k, split, tv, keep,
                     keep_want, ok ? "" : "  FAIL");
         bad += ok ? 0 : 1;
     }

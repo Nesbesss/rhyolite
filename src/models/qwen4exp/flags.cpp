@@ -153,6 +153,12 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
 }
 
 std::optional<int> finish_flags(Options& o) {
+#if defined(RHYOLITE_SAMPLER_502)
+    auto& exp = basalt::core::diagnostics().exp;
+    exp.try_emplace("dflash_temp_scale", 0.20);
+    exp.try_emplace("cum_scale", 0.30);
+    o.lossy.push_back({"sampler-502", "502 sampling changes draft acceptance and can amplify repetition"});
+#endif
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;

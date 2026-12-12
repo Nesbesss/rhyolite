@@ -352,7 +352,7 @@ __device__ __forceinline__ void warp_first(float& bv, int& bi) {
 }
 
 /// Row t's token under a drawn draft (one thread, after the row's final distribution: prob(i) for ids[0 .. n), n > 0):
-/// the draft kept with probability min(1, p(d) / q(d)) on the keep stream, else the residual max(p - q, 0) drawn with the
+/// by default, the draft kept with probability min(1, p(d) / q(d)) on the keep stream, else the residual max(p - q, 0) drawn with the
 /// row's own uniform.  `pick`, the plain draw, stands when the residual has no mass left (only by rounding: an empty
 /// residual means p <= q everywhere, which keeps the draft).
 template <class Prob>
@@ -369,8 +369,13 @@ __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams&
     for (int i = 0; i < n; ++i)
         if (ids[i] == d) { pd = prob(i); break; }
     const double qd = q_of(d);
+#if defined(RHYOLITE_SAMPLER_502)
+    // Keep every drawn proposal in the filtered target support. Rejections still use the original residual.
+    if (pd > 0.0 && qd > 0.0) return d;
+#else
     const float keep = philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep);
     if (qd > 0.0 && (pd >= qd || (double) keep * qd < pd)) return d;
+#endif
     double mass = 0.0;
     for (int i = 0; i < n; ++i) mass += fmax(prob(i) - q_of(ids[i]), 0.0);
     if (!(mass > 0.0)) return pick;

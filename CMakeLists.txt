@@ -111,6 +111,20 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/engine_flags.cmake)
 
+# Compile one draw law per binary. Keep experiments isolated from multi-model builds.
+set(RHYOLITE_SAMPLER "saved" CACHE STRING "Draft sampling policy: saved or 502")
+set_property(CACHE RHYOLITE_SAMPLER PROPERTY STRINGS saved 502)
+if(NOT RHYOLITE_SAMPLER STREQUAL "saved")
+  if(NOT RHYOLITE_SAMPLER STREQUAL "502")
+    message(FATAL_ERROR "RHYOLITE_SAMPLER must be saved or 502")
+  endif()
+  if(NOT BASALT_MODELS STREQUAL "qwen4exp")
+    message(FATAL_ERROR "Experimental samplers require -DBASALT_MODELS=qwen4exp")
+  endif()
+  set_property(SOURCE src/kernels/cuda/sampler.cu tests/kernels/sampler_parity.cpp
+               src/models/qwen4exp/flags.cpp APPEND PROPERTY COMPILE_DEFINITIONS RHYOLITE_SAMPLER_502)
+endif()
+
 # The application manifest, for every program that names a file path in its command line. Windows decodes argv and
 # the CRT's narrow opens in the machine's ANSI code page unless the image says otherwise, so the same pack path
 # opens at one call site and fails at another. The manifest says the process code page is UTF-8 and that long paths
@@ -1124,6 +1138,9 @@ add_executable(basalt src/program/generate.cpp
                        src/program/cli/startup.cpp
                        src/program/cli/gpu.cpp)
 basalt_ship_to_bin(basalt)
+if(NOT RHYOLITE_SAMPLER STREQUAL "saved")
+  set_target_properties(basalt PROPERTIES OUTPUT_NAME "basalt-${RHYOLITE_SAMPLER}")
+endif()
 # the executable links cuBLAS, whose runtime DLL the hosted Windows runner lacks (only the development files are installed),
 # so it cannot start there; the Linux run covers the flag for every platform
 if(BUILD_TESTING AND NOT WIN32)
