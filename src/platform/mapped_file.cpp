@@ -6,6 +6,7 @@
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
 #else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -15,6 +16,11 @@ namespace basalt::platform {
 
 #if defined(_WIN32)
 // --------------------------------------------------------------------------------------------- Windows
+
+bool mapped_residency_supported() { return false; }
+bool mapped_resident(const void*, uint64_t) { return false; }
+void advise_random(const void*, uint64_t) {}
+void advise_sequential(int, uint64_t, uint64_t) {}
 
 std::optional<MappedFile> MappedFile::open_ro(const std::string& path, std::string* err, const MapOptions& opt) {
     auto fail = [&](const std::string& why) -> std::optional<MappedFile> {
@@ -80,6 +86,34 @@ LockResult lock_view(void* p, uint64_t bytes, const LockProgress& progress) {
 
 #else
 // --------------------------------------------------------------------------------------------- Linux
+
+bool mapped_residency_supported() { return true; }
+
+bool mapped_resident(const void* p, uint64_t bytes) {
+    static const uint64_t page = system_page_size();
+    const auto addr = reinterpret_cast<uintptr_t>(p);
+    if (!p || !bytes || !page || bytes > UINTPTR_MAX - addr) return false;
+    const auto start = addr & ~(page - 1);
+    const auto len = addr + bytes - start;
+    const auto count = (len - 1) / page + 1;
+    unsigned char state[2048];
+    if (count > sizeof state || mincore(reinterpret_cast<void*>(start), len, state) != 0) return false;
+    unsigned char all = 1;
+    for (uint64_t i = 0; i < count; ++i) all &= state[i];
+    return (all & 1u) != 0;
+}
+
+void advise_random(const void* p, uint64_t bytes) {
+    const uint64_t page = system_page_size();
+    const auto addr = reinterpret_cast<uintptr_t>(p);
+    if (!p || !bytes || !page || bytes > UINTPTR_MAX - addr) return;
+    const auto start = addr & ~(page - 1);
+    (void) madvise(reinterpret_cast<void*>(start), addr + bytes - start, MADV_RANDOM);
+}
+
+void advise_sequential(int fd, uint64_t offset, uint64_t bytes) {
+    if (fd >= 0 && bytes) (void) posix_fadvise(fd, (off_t) offset, (off_t) bytes, POSIX_FADV_SEQUENTIAL);
+}
 
 std::optional<MappedFile> MappedFile::open_ro(const std::string& path, std::string* err, const MapOptions& opt) {
     auto fail = [&](const std::string& why) -> std::optional<MappedFile> {

@@ -1,5 +1,6 @@
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/compiler.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -8,8 +9,6 @@
 #include <cstring>
 #include <thread>
 #include <vector>
-#include <pthread.h>
-#include <sched.h>
 
 int main() {
     // Qwen4-35B-A3B NVFP4 expert: n_embd=2048, n_ff=512 (32 blocks/row gu, 8 blocks/row down; 36 B/block)
@@ -56,7 +55,7 @@ int main() {
                         int p;
                         while ((p = phase.load(std::memory_order_acquire)) == seen) {
                             if (stop.load(std::memory_order_relaxed)) return;
-                            __builtin_ia32_pause();
+                            basalt::platform::cpu_relax();
                         }
                         seen = p;
                         work(t, cur_ex);
@@ -70,7 +69,7 @@ int main() {
                 done.store(0, std::memory_order_relaxed);
                 phase.fetch_add(1, std::memory_order_release);
                 work(0, cur_ex);
-                while (done.load(std::memory_order_acquire) < nth - 1) __builtin_ia32_pause();
+                while (done.load(std::memory_order_acquire) < nth - 1) basalt::platform::cpu_relax();
             }
             const int reps = 128;
             auto t0 = std::chrono::steady_clock::now();
@@ -79,7 +78,7 @@ int main() {
                 done.store(0, std::memory_order_relaxed);
                 phase.fetch_add(1, std::memory_order_release);
                 work(0, cur_ex);
-                while (done.load(std::memory_order_acquire) < nth - 1) __builtin_ia32_pause();
+                while (done.load(std::memory_order_acquire) < nth - 1) basalt::platform::cpu_relax();
             }
             double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
             stop.store(true, std::memory_order_release);

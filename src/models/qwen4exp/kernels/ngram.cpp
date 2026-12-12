@@ -7,6 +7,8 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/mapped_file.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -21,11 +23,6 @@
 #include <thread>
 #include <vector>
 #include <stdexcept>
-#if defined(__linux__)
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
@@ -375,41 +372,23 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->data = impl_->reader.ram_data();
         impl_->locked = impl_->reader.locked();
     } else if (io.mode == PleIo::Mmap && !io.lock && impl_->data != nullptr) {
-#if defined(__linux__)
-        const uintptr_t p0 = reinterpret_cast<uintptr_t>(impl_->data) & ~uintptr_t(4095u);
-        const size_t plen = (size_t) ((reinterpret_cast<uintptr_t>(impl_->data) + need + 4095u - p0) & ~uintptr_t(4095u));
-        (void) ::madvise(reinterpret_cast<void*>(p0), plen, MADV_RANDOM);
+        basalt::platform::advise_random(impl_->data, need);
         static const bool do_warm = basalt::core::exp_flag("ple_mmap_warm", 1) != 0;
         static const uint64_t min_avail_kb = (uint64_t) std::max(512.0, basalt::core::exp_flag("ple_mmap_min_avail_mib", 2560.0)) * 1024ull;
-        if (do_warm) {
-            auto mem_avail_kb = []() -> uint64_t {
-                FILE* f = std::fopen("/proc/meminfo", "r");
-                if (!f) return 0;
-                char line[256];
-                uint64_t kb = 0;
-                while (std::fgets(line, sizeof line, f)) {
-                    if (std::strncmp(line, "MemAvailable:", 13) == 0) {
-                        std::sscanf(line + 13, "%llu", (unsigned long long*) &kb);
-                        break;
-                    }
-                }
-                std::fclose(f);
-                return kb;
-            };
+        if (do_warm && basalt::platform::mapped_residency_supported()) {
             const uint64_t table_offset = impl_->file->data_start() + t->offset;
-            const int fd = ::open(gguf_path.c_str(), O_RDONLY);
+            const int fd = basalt::platform::open_fd_utf8(gguf_path);
             if (fd >= 0) {
-                (void) ::posix_fadvise(fd, (off_t) table_offset, (off_t) need, POSIX_FADV_SEQUENTIAL);
+                basalt::platform::advise_sequential(fd, table_offset, need);
                 constexpr size_t kChunk = 4u << 20;
                 std::vector<uint8_t> buf(kChunk);
-                std::vector<unsigned char> mc((kChunk >> 12) + 2);
                 const auto wt0 = std::chrono::steady_clock::now();
                 uint64_t disk_bytes = 0;
                 bool complete = true;
                 size_t chunk_i = 0;
                 for (uint64_t off = 0; off < need; off += kChunk, ++chunk_i) {
                     if ((chunk_i & 15u) == 0) {
-                        const uint64_t avail = mem_avail_kb();
+                        const uint64_t avail = basalt::platform::available_memory() / 1024;
                         if (avail > 0 && avail < min_avail_kb) {
                             basalt::log::info("basalt ple", "PLE mmap warm stopped at %.2f/%.2f GiB (MemAvailable %.2f GiB)",
                                               (double) off / (1024.0 * 1024.0 * 1024.0),
@@ -420,26 +399,14 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                         }
                     }
                     const size_t len = (size_t) std::min<uint64_t>(kChunk, need - off);
-                    const uintptr_t a0 = reinterpret_cast<uintptr_t>(impl_->data + off) & ~uintptr_t(4095u);
-                    const uintptr_t a1 = (reinterpret_cast<uintptr_t>(impl_->data + off + len) + 4095u) & ~uintptr_t(4095u);
-                    const size_t np = (size_t) ((a1 - a0) >> 12);
-                    bool resident = false;
-                    if (np <= mc.size() && ::mincore(reinterpret_cast<void*>(a0), (size_t) (a1 - a0), mc.data()) == 0) {
-                        unsigned char all = 1;
-                        for (size_t i = 0; i < np; ++i) all &= mc[i];
-                        resident = (all & 1u) != 0;
+                    if (basalt::platform::mapped_resident(impl_->data + off, len)) continue;
+                    if (!basalt::platform::pread_all(fd, buf.data(), len, table_offset + off)) {
+                        complete = false;
+                        break;
                     }
-                    if (resident) continue;
-                    size_t got = 0;
-                    while (got < len) {
-                        const ssize_t r = ::pread(fd, buf.data() + got, len - got, (off_t) (table_offset + off + got));
-                        if (r <= 0) { complete = false; break; }
-                        got += (size_t) r;
-                    }
-                    if (!complete) break;
-                    disk_bytes += got;
+                    disk_bytes += len;
                 }
-                ::close(fd);
+                basalt::platform::close_fd(fd);
                 if (complete) {
                     impl_->warmed.store(true, std::memory_order_release);
                     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - wt0).count();
@@ -449,7 +416,6 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                 }
             }
         }
-#endif
     }
     impl_->mode = io.mode;
     return true;

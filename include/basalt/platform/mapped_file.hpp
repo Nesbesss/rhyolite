@@ -67,6 +67,14 @@ private:
     uint64_t region_bytes_ = 0;
 };
 
+/// A best-effort snapshot of a mapped range, without touching or pinning it. False if unsupported,
+/// empty, over 2,048 pages or any page is missing. A probe cannot guarantee a later access will hit.
+bool mapped_residency_supported();
+bool mapped_resident(const void* p, uint64_t bytes);
+/// Independent access hints for random reads through a mapping and sequential reads through a descriptor.
+void advise_random(const void* p, uint64_t bytes);
+void advise_sequential(int fd, uint64_t offset, uint64_t bytes);
+
 /// Locks [p, p + bytes) of a mapped view into RAM after asking the OS to read it in, and reports how far it got
 /// (see lock_resident). Used for a table that decode touches at random.
 LockResult lock_view(void* p, uint64_t bytes, const LockProgress& progress = nullptr);

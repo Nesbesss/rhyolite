@@ -52,6 +52,15 @@ int main() {
         bool same = m.has_value();
         for (uint64_t i = 0; same && i < total; ++i) same = m->data()[i] == byte_at(i);
         check(same, "whole file: every byte");
+        if (m) {
+            const auto* p = m->data() + 1;
+            basalt::platform::advise_random(p, total - 2);
+            check(!basalt::platform::mapped_resident(nullptr, 1), "null range is not resident");
+            check(!basalt::platform::mapped_resident(p, 0), "empty range is not resident");
+            check(!basalt::platform::mapped_resident(p, UINT64_MAX), "wrapping range is refused");
+            check(basalt::platform::mapped_resident(p, total - 2) == basalt::platform::mapped_residency_supported(),
+                  "residency of a recently touched unaligned range");
+        }
 
         MappedFile moved = std::move(*m);
         check(!*m && moved.data() != nullptr && moved.size() == total, "move transfers the view");
@@ -122,6 +131,7 @@ int main() {
     }
     {
         const int fd = basalt::platform::open_fd_utf8(path);
+        basalt::platform::advise_sequential(fd, 0, total);
         std::vector<uint8_t> got(total);
         check(fd >= 0 && basalt::platform::pread_all(fd, got.data(), total, 0), "pread_all reads the whole file");
         bool same = true;

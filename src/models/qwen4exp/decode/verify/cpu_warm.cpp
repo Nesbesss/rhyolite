@@ -1,9 +1,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
 #include "cpu_warm.hpp"
-#if defined(__linux__)
-#include <sys/mman.h>
-#endif
+#include "basalt/platform/mapped_file.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
@@ -76,21 +74,6 @@ void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
 }
 #endif
 
-#if defined(__linux__)
-static bool blob_in_ram(const uint8_t* p, size_t bytes) {
-    if (p == nullptr || bytes == 0) return false;
-    const uintptr_t a0 = (uintptr_t) p & ~uintptr_t(4095u);
-    const uintptr_t a1 = ((uintptr_t) p + bytes + 4095u) & ~uintptr_t(4095u);
-    const size_t np = (size_t) ((a1 - a0) >> 12);
-    if (np == 0 || np > 2048) return false;
-    unsigned char vec[2048];
-    if (::mincore((void*) a0, (size_t) (a1 - a0), vec) != 0) return false;
-    unsigned char all = 1;
-    for (size_t i = 0; i < np; ++i) all &= vec[i];
-    return (all & 1u) != 0;
-}
-#endif
-
 // every token's top k (softmax weights over them), summed per predicted expert only the CPU holds; the likeliest
 void warm_select(CpuWarm& c, int warm_mmap) {
     const int NE = c.n_expert, K = std::min(c.k, 16);
@@ -132,17 +115,16 @@ void warm_select(CpuWarm& c, int warm_mmap) {
     c.n_blobs = 0;
     int32_t cold[CpuWarm::kMaxWarmBlobs];
     int ncold = 0;
+    const bool probe = warm_mmap > 0 && basalt::platform::mapped_residency_supported();
     for (int i = 0; i < nb; ++i) {
         const uint8_t* p = c.src->resident_blob(c.layer, best[i]);
-#if defined(__linux__)
-        if (p == nullptr && warm_mmap > 0) {
+        if (p == nullptr && probe) {
             const uint8_t* mp = c.src->mapped_blob_ro(c.layer, best[i]);
             if (mp != nullptr) {
-                if (blob_in_ram(mp, c.bytes)) p = mp;
+                if (basalt::platform::mapped_resident(mp, c.bytes)) p = mp;
                 else cold[ncold++] = best[i];
             }
         }
-#endif
         if (p != nullptr) c.blobs[c.n_blobs++] = p;
     }
     if (ncold > 0) c.src->advise_cpu(c.layer, cold, ncold);
