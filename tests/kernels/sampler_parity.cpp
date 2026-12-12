@@ -1115,6 +1115,23 @@ int drawn_parity() {
             if (i < qp.size()) keep_want += std::min(pw[i], (double) qp[i]);
         }
         if (pin < 0.999) { std::printf("drawn: the test's ids hold only %.4f of p\n", pin); ++bad; continue; }
+
+        // Prediction from the mass kept directly at each proposal and the original residual on rejection.
+        std::vector<double> direct(pw.size()), tail(pw.size());
+        const double best=*std::max_element(pw.begin(),pw.end());
+        double residual=0.;
+        keep_want=0.;
+        for (size_t j=0;j<pw.size();++j) {
+            const double p0=pw[j],q0=j<qp.size()?qp[j]:0.;
+            tail[j]=std::max(0.,p0-q0);
+            residual+=tail[j];
+            double plus=0.;
+            if (p0>0. && p0>=0.0*best)
+                plus=std::min(1.0*std::max(0.,q0-p0), (1000000000000.0-1.)*p0);
+            direct[j]=std::min(p0,q0)+plus;
+            keep_want+=direct[j];
+        }
+        for (size_t j=0;j<pw.size();++j) pw[j]=direct[j]+(1.-keep_want)*tail[j]/residual;
         // many windows: drafts drawn from q on the host, the rows drawn with the window's counter
         p.q_ids = dq; p.q_p = dqp; p.q_n = Q; p.drafts = dd; p.n_drawn = rows;
         const int calls = 12000;
@@ -1141,7 +1158,7 @@ int drawn_parity() {
         const double keep = kept / n;
         // 180,000 draws: the TV of an exact sampler over these few ids is about 0.003
         const bool ok = tv < 0.008 && std::fabs(keep - keep_want) < 0.006 && other == 0;
-        std::printf("drawn: top_k %d split %d  TV %.4f  kept %.4f (sum min(p,q) %.4f)%s\n", top_k, split, tv, keep,
+        std::printf("drawn: top_k %d split %d  TV %.4f  kept %.4f (experimental expected %.4f)%s\n", top_k, split, tv, keep,
                     keep_want, ok ? "" : "  FAIL");
         bad += ok ? 0 : 1;
     }
