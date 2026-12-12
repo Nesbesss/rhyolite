@@ -3,9 +3,9 @@
 // The flat code span becomes two planes with 32 weights per block (NB = n_in / 32).
 // Each high row contains 16*NB bytes of upper nibbles, then 4*NB bytes each of bits 3 and 2.
 // The low rows contain the last two bits. Codes are unsigned after flipping the sign bit.
-// The FP32 scales keep their original offset. One uint32_t per row follows for the bound.
+// The FP32 scales keep their original offset. One uint32_t per row packs two integer bounds.
 //
-// Screen with five or six high bits. Each warp contributes an exact score from a disjoint
+// Screen with four, five or six high bits. Each warp contributes an exact score from a disjoint
 // set of rows. A column's K-th largest contribution, rounded down, is a safe cutoff. Finish
 // every row that can reach it by adding the missing integer dot product. The epilogue for
 // these rows is bit-identical to the full head. A pruned score holds a strict loser bound.

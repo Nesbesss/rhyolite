@@ -95,13 +95,15 @@ constexpr int kVHist = 1024;       // bins per column covering [-128.0, +127.75]
 constexpr float kVBin = 4.0f;      // exact power-of-two scale (zero rounding on bin -> edge)
 constexpr float kInvVBin = 0.25f;
 constexpr int kKeepMax = 64;
+constexpr int kCostBits = 15;     // Bits for the 5-bit screen. The 4-bit screen gets the other 17.
 constexpr int kListCap = 1024;     // rows checked per block in Stage 2
 
 struct alignas(64) I8VScratch {
     unsigned hist[8][kVHist];
     float thr[8];
     unsigned done;
-    int upper[8], step[8];
+    int upper[8], after_bit3[8];
+    uint8_t step[8];
 };
 
 __device__ __forceinline__ float i8p_epilogue(int acc, float sa, float sw) {
@@ -114,6 +116,7 @@ __device__ __forceinline__ void pack_chunk(int row, int b, const int8_t* __restr
                                            uint32_t* __restrict__ row_cost) {
     const int8_t* srow = src + (size_t) row * (size_t) (32 * NB) + b * 32;
     uint8_t u[32];
+    static_assert(7 * 32 * NB < (1 << kCostBits) && 35 * 32 * NB < (1 << (32 - kCostBits)));
     uint32_t cost = 0u;
     const uint4 r0 = *reinterpret_cast<const uint4*>(srow);
     const uint4 r1 = *reinterpret_cast<const uint4*>(srow + 16);
@@ -127,6 +130,9 @@ __device__ __forceinline__ void pack_chunk(int row, int b, const int8_t* __restr
             u[4 * w + j] = val;
             const int m = abs(2 * (int) (val & 7u) - 7) / 2;
             cost += (1u << m) - 1u;
+            const int z = abs(2 * (int) (val & 15u) - 15) / 2;
+            constexpr unsigned d4[8] = {0, 1, 3, 6, 10, 16, 24, 35};
+            cost += d4[z] << kCostBits;
         }
     }
     uint32_t nib[4], top[2] = {}, low[2];
@@ -192,14 +198,14 @@ struct Hi6Row {
 template <int NB>
 __device__ __forceinline__ void load_hi6_row(const uint8_t* __restrict__ hi6,
                                              const float* __restrict__ scales,
-                                             int row, int lane, Hi6Row<NB>& r, bool wide) {
+                                             int row, int lane, Hi6Row<NB>& r, bool wide, bool four) {
     const uint8_t* rp = hi6 + (size_t) row * (size_t) (24 * NB);
 #pragma unroll
     for (int i = 0; i < Hi6Row<NB>::N; ++i) {
         const int b = lane + 32 * i;
         if (b < NB) {
             r.nib[i] = __ldcs(reinterpret_cast<const uint4*>(rp) + b);
-            r.top[i] = __ldcs(reinterpret_cast<const uint32_t*>(rp + 16 * NB) + b);
+            r.top[i] = four ? 0u : __ldcs(reinterpret_cast<const uint32_t*>(rp + 16 * NB) + b);
             r.bit2[i] = wide ? __ldcs(reinterpret_cast<const uint32_t*>(rp + 20 * NB) + b) : 0u;
         }
     }
@@ -237,7 +243,7 @@ __device__ __forceinline__ void load_full_row(const uint8_t* __restrict__ hi6,
     if (lane == 0) r.sw = __ldg(scales + row);
 }
 
-// A 5-bit pass reads the high nibbles and bit 3. Paying for bit 2 up front is faster when
+// Top-1 starts with nibbles. A 5-bit pass also reads bit 3. Paying for bit 2 up front is faster when
 // the union of possible winners across the columns would require many sparse tail reads.
 template <int NC>
 __device__ __forceinline__ bool screen_six(int keep) {
@@ -249,15 +255,19 @@ __device__ __forceinline__ bool screen_six(int keep) {
 //     |x| <= d * step + max(|x| - d * step, 0),   d = 1, 2, 4 (take the first m).
 // The row stores sum(2^m - 1). The excess terms for all three d depend only on the token.
 // Hence the bound is (7 * sum(x) + sum(|x|)) / 2 + step * row_cost + excess. The numerator
-// is even. For two missing bits, use 3 * sum(max(x,0)). Both include all boundary ties.
+// is even. For four missing bits use 7.5 +/- (0.5 + m), m in [0,7], and d = 1,2,3,4,6,8,11.
+// The prefix sums of d for both bounds fit in the same word. After loading bit 3, the last
+// three bits add at most 7 * sum(max(x,0)). Two missing bits add at most 3 * sum(max(x,0)).
 template <int NB>
-__device__ __forceinline__ int bound_step(int l1) {
-    return (l1 + 48 * NB) / (96 * NB);  // One third of the mean |x|, rounded. At most 43.
+__device__ __forceinline__ int bound_step(int l1, bool four) {
+    const int divisor = (four ? 6 : 3) * 32 * NB;
+    // At most 21 or 43 respectively, so even the largest d * step fits in an unsigned byte.
+    return (l1 + divisor / 2) / divisor;
 }
 
 template <int NB, int NC>
 __device__ __forceinline__ void eval_tail(const uint8_t* hi6, const uint8_t* low, const int4 (*sx)[2][NB],
-                                          int row, int lane, bool wide, int (&acc)[NC]) {
+                                          int row, int lane, bool wide, bool four, int (&acc)[NC]) {
     const auto* lo = reinterpret_cast<const uint2*>(low) + (size_t) row * NB;
     const auto* bit2 = reinterpret_cast<const uint32_t*>(hi6 + ((size_t) row * 24 + 20) * NB);
 #pragma unroll
@@ -266,9 +276,11 @@ __device__ __forceinline__ void eval_tail(const uint8_t* hi6, const uint8_t* low
     for (int b = lane; b < NB; b += 32) {
         const uint2 pair = __ldg(lo + b);
         const uint32_t top = wide ? 0u : __ldg(bit2 + b);
+        const uint32_t msb = four ? __ldg(bit2 + b - NB) : 0u;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const int v = (int) i8planes::tail(k < 4 ? pair.x : pair.y, top, k);
+            const int v = (int) i8planes::tail(k < 4 ? pair.x : pair.y, top, k)
+                        | (int) (((msb >> k) & 0x01010101u) << 3);
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
                 const int4 a = sx[j][k / 4][b];
@@ -300,11 +312,12 @@ __device__ __forceinline__ void screen_rows(int block, int blocks, int tid, cons
     const int warp = tid >> 5;
     const int keep = __ldg(k_ptr);
     const bool wide = screen_six<NC>(keep);
+    const bool four = keep == 1;
     const int row0 = block * kWpb + warp;
     const int stride = blocks * kWpb;
 
     Hi6Row<NB> cur;
-    if (keep != 0 && row0 < n_out) load_hi6_row<NB>(hi6, scales, row0, lane, cur, wide);
+    if (keep != 0 && row0 < n_out) load_hi6_row<NB>(hi6, scales, row0, lane, cur, wide, four);
     pdl_wait();
     if (keep == 0) return;
 
@@ -342,7 +355,7 @@ __device__ __forceinline__ void screen_rows(int block, int blocks, int tid, cons
             const int j = i / NB, b = i % NB;
             const int4 a = sx[j][0][b], z = sx[j][1][b];
             const int v[8] = {a.x, a.y, a.z, a.w, z.x, z.y, z.z, z.w};
-            const unsigned q = bound_step<NB>(sumabs_s[j]) * 0x01010101u;
+            const unsigned q = bound_step<NB>(sumabs_s[j], four) * 0x01010101u;
             unsigned excess = 0u;
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
@@ -350,6 +363,12 @@ __device__ __forceinline__ void screen_rows(int block, int blocks, int tid, cons
                 excess = __dp4a(__vsubus4(u, q), 0x01010101u, excess);
                 excess = __dp4a(__vsubus4(u, 2 * q), 0x01010101u, excess);
                 excess = __dp4a(__vsubus4(u, 4 * q), 0x01010101u, excess);
+                if (four) {
+                    excess = __dp4a(__vsubus4(u, 3 * q), 0x01010101u, excess);
+                    excess = __dp4a(__vsubus4(u, 6 * q), 0x01010101u, excess);
+                    excess = __dp4a(__vsubus4(u, 8 * q), 0x01010101u, excess);
+                    excess = __dp4a(__vsubus4(u, 11 * q), 0x01010101u, excess);
+                }
             }
             atomicAdd(&excess_s[j], (int) excess);
         }
@@ -361,8 +380,9 @@ __device__ __forceinline__ void screen_rows(int block, int blocks, int tid, cons
         bad_s[tid] = isfinite(sa) ? 0 : 1;
         if (block == 0) {
             const int sum = suma_i_s[tid], l1 = sumabs_s[tid];
-            vs->step[tid] = wide ? 0 : bound_step<NB>(l1);
-            vs->upper[tid] = wide ? 3 * (sum + l1) / 2 : (7 * sum + l1) / 2 + excess_s[tid];
+            vs->step[tid] = wide ? 0 : (uint8_t) bound_step<NB>(l1, four);
+            if (four) vs->after_bit3[tid] = 7 * ((sum + l1) / 2);
+            vs->upper[tid] = wide ? 3 * (sum + l1) / 2 : ((four ? 15 : 7) * sum + l1) / 2 + excess_s[tid];
         }
     }
     __syncthreads();
@@ -373,7 +393,7 @@ __device__ __forceinline__ void screen_rows(int block, int blocks, int tid, cons
     for (int row = row0; row < n_out; row += stride) {
         const int nrow = row + stride;
         Hi6Row<NB> nxt;
-        if (nrow < n_out) load_hi6_row<NB>(hi6, scales, nrow, lane, nxt, wide);
+        if (nrow < n_out) load_hi6_row<NB>(hi6, scales, nrow, lane, nxt, wide, four);
 
         int acc[NC];
 #pragma unroll
@@ -419,7 +439,7 @@ __device__ __forceinline__ void screen_rows(int block, int blocks, int tid, cons
             // Use the output buffer as temporary storage for the exact partial integer, including
             // values above 2^24. Stage 2 replaces every entry with a logit or a strict loser bound.
             y[(size_t) lane * n_out + row] = __int_as_float(raw);
-            const float guess = i8p_epilogue(raw + (wide ? 3 : 7) * sum / 2, sa, sw);
+            const float guess = i8p_epilogue(raw + (four ? 15 : wide ? 3 : 7) * sum / 2, sa, sw);
             if (guess > lmax_lane) {
                 lmax_lane = guess;
                 best_row = row;
@@ -436,7 +456,7 @@ __device__ __forceinline__ void screen_rows(int block, int blocks, int tid, cons
         const int winner = __shfl_sync(0xffffffffu, best_row, j);
         if (winner < 0) continue;
         int tail[1];
-        eval_tail<NB, 1>(hi6, low, sx + j, winner, lane, wide, tail);
+        eval_tail<NB, 1>(hi6, low, sx + j, winner, lane, wide, four, tail);
         if (lane == j) lmax_lane = i8p_epilogue(best_hi + tail[0], sa_s[j], __ldg(scales + winner));
     }
 
@@ -554,6 +574,7 @@ __device__ __forceinline__ void finish_rows(int block, int blocks, int tid, cons
     const int warp = tid >> 5;
     const int keep = k_ptr != nullptr ? __ldg(k_ptr) : 0;
     const bool wide = screen_six<NC>(keep);
+    const bool four = keep == 1;
 
     auto load_x = [&]() {
         for (int i = tid; i < NC * NB; i += kWpb * kWarp) {
@@ -605,7 +626,8 @@ __device__ __forceinline__ void finish_rows(int block, int blocks, int tid, cons
         for (int i = tid; i < r1 - r0; i += kWpb * kWarp) {
             uint32_t m = 0u;
             const int r = r0 + i;
-            const int cost = wide ? 0 : (int) row_cost[r];
+            const uint32_t packed = wide ? 0u : row_cost[r];
+            const int cost = four ? (int) (packed >> kCostBits) : (int) (packed & ((1u << kCostBits) - 1));
             const float sw = scales[r];
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
@@ -634,15 +656,47 @@ __device__ __forceinline__ void finish_rows(int block, int blocks, int tid, cons
     for (int i = warp; i < n; i += kWpb) {
         const uint32_t entry = list[i];
         const int row = r0 + (int) (entry & 0xffffu);
+        float* cell = y + (size_t) (lane < NC ? lane : 0) * ld_y + row;
+        bool active = lane < NC && ((entry >> 16) & (1u << lane));
+        int raw = active ? __float_as_int(*cell) : 0;
+        if (four) {
+            // Refine all surviving columns with bit 3 before fetching the other three bits.
+            const uint32_t* b3 = reinterpret_cast<const uint32_t*>(hi6 + ((size_t) row * 24 + 16) * NB);
+            int next[NC]{};
+#pragma unroll
+            for (int b = lane; b < NB; b += 32) {
+                const unsigned bits = __ldg(b3 + b);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const int vec = (bits >> k) & 0x01010101u;
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        const int4 u = sx[j][k / 4][b];
+                        const int words[4] = {u.x, u.y, u.z, u.w};
+                        next[j] = DP4A(vec, words[k & 3], next[j]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                const int dot = __reduce_add_sync(0xffffffffu, next[j]);
+                if (lane == j) raw += 8 * dot;
+            }
+            if (active) {
+                const float sw = scales[row], sa = sa_s[lane];
+                const float ub = i8p_epilogue(raw + vs->after_bit3[lane], sa, sw);
+                if (ub < vs->thr[lane] && sw >= 0.f && sa >= 0.f && isfinite(sa) && isfinite(sw)) {
+                    *cell = ub;
+                    active = false;
+                }
+            }
+            if (!__any_sync(0xffffffffu, active)) continue;
+        }
         int tail[NC];
-        eval_tail<NB, NC>(hi6, low, sx, row, lane, wide, tail);
+        eval_tail<NB, NC>(hi6, low, sx, row, lane, wide, false, tail);
 #pragma unroll
         for (int j = 0; j < NC; ++j) {
-            if (lane == j && (entry & (1u << (16 + j)))) {
-                float* cell = y + (size_t) j * ld_y + row;
-                const int raw = __float_as_int(*cell);
-                *cell = i8p_epilogue(raw + tail[j], sa_s[j], scales[row]);
-            }
+            if (lane == j && active) *cell = i8p_epilogue(raw + tail[j], sa_s[j], scales[row]);
         }
     }
 }
