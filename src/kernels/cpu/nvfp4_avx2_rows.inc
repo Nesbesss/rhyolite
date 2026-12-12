@@ -17,6 +17,10 @@ namespace basalt::kernels::cpu {
 extern std::atomic<uint64_t> g_nvfp4_batch_epoch;
 namespace {
 
+// The AVX2 kernel keeps the low and high nibbles in separate vectors and reorders
+// activations once per batch. Leave the VNNI kernels' operand order and prefetch intact.
+constexpr bool kSplitNibbles = !BASALT_NVFP4_VNNI && !BASALT_NVFP4_VNNI_INT8;
+
 // UE4M3 scale as ggml's dot decodes it (nvfp4_scale in ggml_cpu_dots.c), one entry per 7-bit code.  Built at compile
 // time: this file is compiled with vector extensions, and a static constructor here would run before the CPU is checked.
 struct ScaleLut {
@@ -30,13 +34,12 @@ struct ScaleLut {
         }
     }
 };
-constexpr ScaleLut kLut{};
+[[maybe_unused]] constexpr ScaleLut kLut{};
 
 constexpr int kMaxN = 16384;
 constexpr int kMaxT = 8;
 
-// Pre-unpacked Q8_0 activation pair for one NVFP4 block (64 weights = 2 Q8_0 blocks): sub-blocks (0, 2) in ya,
-// sub-blocks (1, 3) in yb, and Q8_0 scales (d0 on lanes 0..3, d1 on lanes 4..7) in d.
+// Two Q8_0 blocks. The d0 and d1 scales apply to the low and high 128-bit halves respectively.
 struct alignas(32) TokBlk {
     __m256i ya, yb;
     __m256 d;
@@ -58,7 +61,7 @@ inline float hsum8(__m256 x) {
     return _mm_cvtss_f32(res);
 }
 
-// One decoded weight block: sub-blocks (0, 2) and (1, 3) and the matching scales.
+// A decoded pair of 32-lane weight vectors and their scales.
 struct Blk {
 #if !BASALT_NVFP4_VNNI_INT8
     __m256i aa, ab;
@@ -69,7 +72,9 @@ struct Blk {
 
 inline Blk decode(const block_nvfp4* x) {
     const __m128i v128 = _mm_loadu_si128((const __m128i*) kvalues_fp4);
+#if BASALT_NVFP4_VNNI || BASALT_NVFP4_VNNI_INT8
     const __m256i values = _mm256_inserti128_si256(_mm256_castsi128_si256(v128), v128, 1);
+#endif
 #if !BASALT_NVFP4_VNNI_INT8
     const __m128i a128 = _mm_abs_epi8(v128);
     const __m256i abs_values = _mm256_inserti128_si256(_mm256_castsi128_si256(a128), a128, 1);
@@ -78,6 +83,25 @@ inline Blk decode(const block_nvfp4* x) {
     const __m256i q = _mm256_loadu_si256((const __m256i*) x->qs);
     const __m256i lo = _mm256_and_si256(q, m4b);
     const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
+#if !BASALT_NVFP4_VNNI && !BASALT_NVFP4_VNNI_INT8
+    Blk b;
+    // vpsignb only needs the sign bit. The magnitude lookup zeroes both encodings of zero,
+    // so the bits shifted into the bottom of each byte cannot change a product.
+    b.wa = _mm256_slli_epi16(q, 4);
+    b.wb = q;
+    b.aa = _mm256_shuffle_epi8(abs_values, lo);
+    b.ab = _mm256_shuffle_epi8(abs_values, hi);
+    // Each UE4M3 code shifted left seven bits encodes ggml's scale divided by 128 as
+    // binary16, including subnormals. Fold the exact inverse into each Q8_0 scale once.
+    // Ignore bit 7 and map 0x7f to zero, as in the lookup table.
+    uint32_t packed;
+    std::memcpy(&packed, x->d, sizeof packed);
+    const __m128i mask = _mm_set1_epi8(0x7f);
+    const __m128i code = _mm_and_si128(_mm_cvtsi32_si128((int) packed), mask);
+    const __m128i valid = _mm_andnot_si128(_mm_cmpeq_epi8(code, mask), code);
+    const __m128i idx = _mm_setr_epi8(-1, 0, -1, 0, -1, 1, -1, 1, -1, 2, -1, 2, -1, 3, -1, 3);
+    b.sa = b.sb = _mm256_cvtph_ps(_mm_srli_epi16(_mm_shuffle_epi8(valid, idx), 1));
+#else
     const __m256i ia = _mm256_unpacklo_epi64(lo, hi);
     const __m256i ib = _mm256_unpackhi_epi64(lo, hi);
     Blk b;
@@ -91,6 +115,7 @@ inline Blk decode(const block_nvfp4* x) {
                 s3 = kLut.v[x->d[3] & 0x7F];
     b.sa = _mm256_setr_ps(s0, s0, s0, s0, s2, s2, s2, s2);
     b.sb = _mm256_setr_ps(s1, s1, s1, s1, s3, s3, s3, s3);
+#endif
     return b;
 }
 
@@ -105,6 +130,14 @@ inline void prep_tokens(const block_q8_0* const* y, int nb, TokBlk* tb) {
             dst.yb = _mm256_permute2x128_si256(y0, y1, 0x31);
             dst.d = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(h2f(y[t][2 * ib].d))),
                                          _mm_set1_ps(h2f(y[t][2 * ib + 1].d)), 1);
+            if constexpr (kSplitNibbles) {
+                // In each 128-bit half take the first eight values from each of the two
+                // 16-value sub-blocks for the low nibbles, then the remaining eight for high.
+                const __m256i even = dst.ya, odd = dst.yb;
+                dst.ya = _mm256_unpacklo_epi64(even, odd);
+                dst.yb = _mm256_unpackhi_epi64(even, odd);
+                dst.d = _mm256_mul_ps(dst.d, _mm256_set1_ps(128.0f));
+            }
         }
     }
 }
@@ -145,8 +178,18 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
             }
         }
     }
-    for (int k = 0; k < R; ++k)
-        for (int t = 0; t < NT; ++t) res[k][t] = hsum8(_mm256_add_ps(acc1[k][t], acc2[k][t]));
+    for (int k = 0; k < R; ++k) {
+        for (int t = 0; t < NT; ++t) {
+            __m256 a = acc1[k][t], b = acc2[k][t];
+            if constexpr (kSplitNibbles) {
+                // Restore ggml's sub-block order before the first cross-lane addition.
+                const __m256 even = _mm256_shuffle_ps(a, b, _MM_SHUFFLE(1, 0, 1, 0));
+                b = _mm256_shuffle_ps(a, b, _MM_SHUFFLE(3, 2, 3, 2));
+                a = even;
+            }
+            res[k][t] = hsum8(_mm256_add_ps(a, b));
+        }
+    }
 }
 
 struct TokCacheKey {
@@ -184,7 +227,7 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
     prep_tokens_cached<NT>(y, nb, tb);
     float res[2][kMaxT];
     for (int r = r0; r < r1; ++r) {
-        if (r + 2 < r1) {
+        if (!kSplitNibbles && r + 2 < r1) {
             const uint8_t* pg = blob + (size_t) (r + 2) * gu_row;
             const uint8_t* pu = blob + up_off + (size_t) (r + 2) * gu_row;
             for (size_t o = 0; o < gu_row; o += 128) {
@@ -218,7 +261,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
     int r = r0;
     if constexpr (NT <= 2) {
         for (; r + 2 <= r1; r += 2) {
-            if (r + 4 < r1) {
+            if (!kSplitNibbles && r + 4 < r1) {
                 const uint8_t* pd = w0 + (size_t) (r + 4) * row_bytes;
                 for (size_t o = 0; o < row_bytes * 2; o += 128) _mm_prefetch((const char*) (pd + o), _MM_HINT_T0);
             }
@@ -232,7 +275,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
         }
     }
     for (; r < r1; ++r) {
-        if (r + 3 < r1) {
+        if (!kSplitNibbles && r + 3 < r1) {
             const uint8_t* pd = w0 + (size_t) (r + 3) * row_bytes;
             for (size_t o = 0; o < row_bytes; o += 128) _mm_prefetch((const char*) (pd + o), _MM_HINT_T0);
         }
@@ -284,4 +327,3 @@ void BASALT_NVFP4_EXPORT(nvfp4_256_down_rows)(const uint8_t* w, size_t row_bytes
 }
 
 }  // namespace basalt::kernels::cpu
-

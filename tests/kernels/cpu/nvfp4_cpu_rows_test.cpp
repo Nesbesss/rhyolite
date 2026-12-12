@@ -308,6 +308,9 @@ int main() {
         // reference, so the AVX2 builds and the AVX-512 rows agree to twice its tolerance
         bad += check(2048, 96, true, false, m);
         bad += check(512, 130, false, false, m);
+        // Exercise all 256 scale bytes across multiple consecutive accumulations.
+        bad += check(2048, 33, false, true, m);
+        bad += check(512, 33, true, true, m);
         bad += check_extremes(m);
     }
     bad += check_native_softcap(GGML_TYPE_Q8_0);
