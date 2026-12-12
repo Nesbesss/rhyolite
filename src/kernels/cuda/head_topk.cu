@@ -7,7 +7,7 @@
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/q80p.cuh"
+#include "basalt/kernels/i8_planes.cuh"
 
 #include <cub/block/block_merge_sort.cuh>
 #include <cub/warp/warp_merge_sort.cuh>
@@ -709,7 +709,8 @@ __global__ __launch_bounds__(kI8pWarps * 32, 2) void topk_i8p_kernel(const __nv_
         for (int i = 0; i < 2; ++i) {
             const int b = lane + 32 * i;
             rb.nib[i] = __ldcs(reinterpret_cast<const uint4*>(hp) + b);
-            rb.top[i] = __ldcs(reinterpret_cast<const uint2*>(hp + 16 * kI8pNb) + b);
+            rb.top[i] = make_uint2(__ldcs(reinterpret_cast<const uint32_t*>(hp + 16 * kI8pNb) + b),
+                                   __ldcs(reinterpret_cast<const uint32_t*>(hp + 20 * kI8pNb) + b));
             if constexpr (!Hi6Only) {
                 const uint8_t* lp = low + (size_t) hrow * (size_t) (8 * kI8pNb);
                 rb.low[i] = __ldcs(reinterpret_cast<const uint2*>(lp) + b);
@@ -732,18 +733,14 @@ __global__ __launch_bounds__(kI8pWarps * 32, 2) void topk_i8p_kernel(const __nv_
             const uint32_t nb[4] = {cur.nib[i].x, cur.nib[i].y, cur.nib[i].z, cur.nib[i].w};
             const uint32_t tp[2] = {cur.top[i].x, cur.top[i].y};
             int w[8];
-            if constexpr (Hi6Only) {
 #pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    uint32_t h0, h1;
-                    q80p::hi6(nb[p], tp[p >> 1], p, h0, h1);
-                    w[2 * p] = (int) h0;
-                    w[2 * p + 1] = (int) h1;
+            for (int k = 0; k < 8; ++k) {
+                const auto hi = i8planes::high(nb[k / 2], tp[0], tp[1], k);
+                if constexpr (Hi6Only) {
+                    w[k] = (int) hi;
+                } else {
+                    w[k] = i8planes::codes(hi, k < 4 ? cur.low[i].x : cur.low[i].y, k);
                 }
-            } else {
-                const uint32_t lw[2] = {cur.low[i].x, cur.low[i].y};
-#pragma unroll
-                for (int p = 0; p < 4; ++p) q80p::codes(nb[p], tp[p >> 1], lw[p >> 1], p, w[2 * p], w[2 * p + 1]);
             }
 #pragma unroll
             for (int c = 0; c < 8; ++c) {
