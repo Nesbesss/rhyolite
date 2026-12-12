@@ -1086,12 +1086,30 @@ int drawn_parity() {
     std::discrete_distribution<int> qdraw(qp.begin(), qp.end());
     int* dtop = nullptr;
     check(cudaMalloc(&dtop, (size_t) rows * 32 * sizeof(int)), "kept lists");
-    // Original controls plus the eligible default case on all three narrow implementations.
-    for (const int variant : {0, 1, 2}) for (const int split : {0, 1, 2}) {
+    // Both sides of the protected probability floor, plus cases that must retain the target distribution.
+    enum DrawCase { narrow, wider, standard, confident, tied, control_first, control_tail, extra_filter };
+    const DrawCase cases[] = {narrow, wider, standard,
+#if defined(RHYOLITE_SAMPLER_PROTECTED)
+                              confident, tied, control_first, control_tail, extra_filter,
+#endif
+    };
+    for (const auto variant : cases) for (const int split : {0, 1, 2}) {
         basalt::kernels::SamplerParams p;
-        const int top_k = variant == 1 ? 32 : 20;
-        p.top_k = top_k; p.top_p = 0.95f; p.temperature = variant == 2 ? 1.f : 0.9f; p.seed = 99;
-        p.draw_drafts = variant == 2;
+        const int top_k = variant == wider ? 32 : 20;
+        p.top_k = top_k; p.top_p = 0.95f; p.temperature = variant >= standard ? 1.f : 0.9f; p.seed = 99;
+        p.draw_drafts = variant >= standard;
+#if defined(RHYOLITE_SAMPLER_PROTECTED)
+        if (variant == extra_filter) p.min_keep = 2;
+        if (split == 0 && variant >= confident) {
+            std::vector<float> row = one;
+            if (variant == confident) row[top[0]] = 9.f;
+            if (variant == tied) row[top[1]] = row[top[0]];
+            if (variant == control_first) row[RHYOLITE_RESERVED_BEGIN] = 6.2f;
+            if (variant == control_tail) row[RHYOLITE_RESERVED_END - 1] = 5.f;
+            for (int t = 0; t < rows; ++t) std::copy(row.begin(), row.end(), l.begin() + (size_t) t * vocab);
+            check(cudaMemcpy(dl, l.data(), l.size() * sizeof(float), cudaMemcpyHostToDevice), "guard logits upload");
+        }
+#endif
         // the ids that can come out: the kept list (top_ids) and q's; p of each queried through qprob (rows ask for
         // different ids)
         p.top_ids = dtop; p.n_top = 32;
@@ -1133,7 +1151,7 @@ int drawn_parity() {
             pw[i] = (pw[i] > 0.0 ? q : 0.0) + (1.0 - keep_want) * tail;
         }
 #elif defined(RHYOLITE_SAMPLER_PROTECTED)
-        if (variant == 2) {
+        if (variant == standard || variant == confident) {
             // Independent CPU expectation. Read P through qprob, use bisection and form F explicitly.
             const size_t j0 = (size_t) (std::max_element(pw.begin(), pw.end()) - pw.begin());
             const double p0 = pw[j0], floor = p0 >= 0.80 ? 0.50 : 0.10;
@@ -1148,7 +1166,7 @@ int drawn_parity() {
                 largest = std::max(largest, w[i]);
                 next = std::max(next, pw[i]);
             }
-            if (reserved || p0 - next < 1.e-4) { ++bad; continue; }
+            if (reserved || p0 - next < 1.e-4 || (p0 >= 0.80) != (variant == confident)) { ++bad; continue; }
             const double gap = std::max(1.e-4, 0.01 * (p0 - next));
             double lo = std::min(p0 + donors, std::max(w[j0], floor * next + gap));
             double hi = std::min(std::min(16. * p0, 1. - floor * (1. - p0)),
