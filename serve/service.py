@@ -2004,7 +2004,8 @@ class Service:
                                             prose = RepeatedBlock(self.thinking_loop_tokens)
                                         lag = prose.observe(raw_ids, piece, prose=True)
                                         if (lag and not parser.buf.strip("\n") and not detok.pending()
-                                                and not getattr(parser, "fence", None) and repeated_prose(raw_ids, lag, self.tok)):
+                                                and not getattr(parser, "fence", None)
+                                                and repeated_prose(raw_ids, lag, self.tok, prose.count)):
                                             print(f"[server] stopping repeated {lag}-token answer at token {n}", flush=True)
                                             finish = "stop"
                                             break

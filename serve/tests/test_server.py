@@ -3299,6 +3299,43 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], loop)
 
+    def test_502_repeating_plan_stops_on_a_sentence_boundary_after_recovery(self):
+        self.engine.info = {"lossy": "sampler-502"}
+        block = ("First I need to check which function creates the window.\n\n"
+                 "Then I will attach the new view and display the pixels.\n\n")
+        self.engine.THOUGHT = block * 15
+        self.engine.ANSWER = block * 15
+        code, result = self.post("/v1/messages", {
+            "model": "basalt", "max_tokens": 3000, "messages": [{"role": "user", "content": "Please fix the display."}],
+        })
+        self.assertEqual(code, 200, result)
+        self.assertEqual(len(self.engine.prompts), 2)
+        answer = "".join(c["text"] for c in result["content"] if c["type"] == "text")
+        self.assertTrue(answer.rstrip().endswith("."))
+        self.assertTrue(self.engine.ANSWER.startswith(answer))
+        self.assertEqual(answer.count("First I need"), 3)
+        self.assertEqual(result["stop_reason"], "end_turn")
+
+    def test_502_streaming_tool_arguments_can_repeat_the_same_paragraph(self):
+        self.engine.info = {"lossy": "sampler-502"}
+        block = "This code has a single window and loads every image from the same directory.\n\n"
+        text = block * 12 + "Done."
+        self.engine.ANSWER = ("<tool_call>\n<function=write>\n<parameter=content>\n"
+                              + text + "\n</parameter>\n</function>\n</tool_call>")
+        code, result = self.post("/v1/messages", {
+            "model": "basalt", "stream": True, "max_tokens": 2600,
+            "messages": [{"role": "user", "content": "Write the document."}],
+            "tools": [{"name": "write", "input_schema": {
+                "type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"],
+            }}],
+        })
+        self.assertEqual(code, 200, result)
+        events = [json.loads(line[6:]) for line in result.splitlines() if line.startswith("data: ")]
+        args = "".join(e["delta"]["partial_json"] for e in events if e["type"] == "content_block_delta"
+                       and e["delta"]["type"] == "input_json_delta")
+        self.assertEqual(json.loads(args), {"content": text})
+        self.assertEqual([e["delta"]["stop_reason"] for e in events if e["type"] == "message_delta"], ["tool_use"])
+
     def test_502_persistent_paragraph_stops_only_in_answer_prose(self):
         self.engine.info = {"lossy": "sampler-502"}
         block = "This code has a single window and loads every image from the same directory.\n\n"
@@ -3310,8 +3347,8 @@ class ThinkingBudget(unittest.TestCase):
                 self.assertEqual(code, 200, b)
                 answer = b["choices"][0]["message"]["content"]
                 if stop:
-                    self.assertGreaterEqual(len(answer), len(block) * 4)
-                    self.assertLess(len(answer), len(block) * 6)
+                    self.assertEqual(answer.count(block.strip()), 4)
+                    self.assertTrue(answer.rstrip().endswith("."))
                     self.assertTrue(text.startswith(answer))
                     self.assertEqual(b["choices"][0]["finish_reason"], "stop")
                 else:

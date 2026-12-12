@@ -43,7 +43,9 @@ Greedy and explicitly seeded requests bypass the modified acceptance rule. The w
 
 The original 502 source snapshot and its benchmark scores predate these safeguards. The integrated build checks only the reply currently being generated. A detected reasoning loop switches the request to ordinary target draws. If the text keeps cycling, the server closes reasoning at a clean token boundary and gives the model the remaining budget to answer. A recurring plan with small edits can also trigger recovery.
 
-The server also stops a visible multi-line paragraph repeated verbatim. It cannot retract text already streamed. This last resort may end an intentionally repetitive paragraph request early. It skips fenced code, tool arguments, structured outputs, explicit seeds and greedy requests. Set `--thinking-loop-tokens 0` to turn off the server checks. This leaves the engine's draft fallback in place.
+The server also checks visible prose at sentence and line boundaries. With the default settings, a multi-sentence plan can trip the check after three identical copies. A single-sentence refrain needs at least four. The check requires a line break, enough distinct words and at least 64 matching tokens. It ignores fenced code, tool arguments, structured output grammars, explicitly seeded requests and greedy requests. Text already streamed remains visible. A request to intentionally repeat the same paragraphs may end early.
+
+To disable the server checks, pass `--thinking-loop-tokens 0`. The engine still switches away from aggressive draft acceptance if it detects a loop in reasoning. When many identical paragraphs are already part of a conversation, retry from before the first bad reply or start a fresh session. Restarting the server clears its in-memory prompt cache but leaves client-side history intact.
 
 ## Live Claude Code session
 

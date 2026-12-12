@@ -47,10 +47,35 @@ class RepetitionTest(unittest.TestCase):
             self.assertEqual(check.observe(ids, "x"), 0)
         self.assertLessEqual(len(check.history), 65536)
 
+    def test_three_matching_paragraphs_must_all_belong_to_this_answer(self):
+        plan = [(i, "." if i == 50 else "x") for i in range(51)]
+        prefix = list(range(51)) * 100
+        self.assertEqual(feed(plan * 2, prefix=prefix, prose=True), (0, 0))
+        self.assertEqual(feed(plan * 3, prefix=prefix, prose=True), (153, 51))
+        self.assertEqual(feed(plan * 3, minimum=1024, prose=True), (0, 0))
+
+    def test_visible_refrains_need_more_evidence_and_exclude_code_comments(self):
+        class Decoder:
+            text = "The desktop program should create exactly one operating window on the main computer screen.\n"
+
+            def decode(self, tokens):
+                return self.text
+
+        decoder = Decoder()
+        ids = list(range(51)) * 4
+        self.assertFalse(repeated_prose(ids, 51, decoder, 153))  # earlier ids belong to another block
+        self.assertTrue(repeated_prose(ids, 51, decoder, 204))
+        decoder.text += "Then show its contents.\n"
+        self.assertTrue(repeated_prose(ids, 51, decoder, 153))
+        for marker in ("// ", "/* ", "# ", "- ", "* ", "+ "):
+            with self.subTest(marker=marker):
+                decoder.text = marker + Decoder.text
+                self.assertFalse(repeated_prose(ids, 51, decoder, 204))
+
     def test_structured_text_is_not_prose(self):
         ids = list(range(64))
         class Decoder:
             @staticmethod
             def decode(tokens):
                 return '{"value":"render every pixel from memory into an opaque window so the user sees it."}\n'
-        self.assertFalse(repeated_prose(ids, 64, Decoder()))
+        self.assertFalse(repeated_prose(ids, 64, Decoder(), len(ids)))

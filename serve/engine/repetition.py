@@ -41,30 +41,44 @@ class RepeatedBlock:
             self.ticks = "`" * ((len(text) - len(text.rstrip("`"))) % 3)
         recurring = not prose and self.count % 16 == 0 and self._recurring(ids)
         # For a visible answer act only at a natural boundary, never mid-sentence.
-        if self.fenced or self.ticks or self.count <= self.minimum:
+        if self.fenced or self.ticks:
             return 0
         if prose:
             if not piece.endswith((".", "!", "?", "\n")):
                 return 0
-        elif self.count % 8:
-            return 0
-        # Check only a bounded suffix. The existing one-token
-        # guard handles period one. Every comparison is exact, with no hash hits.
-        for lag in range(2, min(self.count // 4, self.count - self.minimum, 512) + 1):
+            # Paragraphs must also pass the prose checks below. Three full
+            # copies are enough for a multi-sentence plan. Keep a floor of
+            # 64 consecutive matching tokens even for a short paragraph.
+            start, copies, minimum = 24, 3, max(64, self.minimum // 4)
+        else:
+            if self.count <= self.minimum or self.count % 8:
+                return 0
+            start, copies, minimum = 2, 4, self.minimum
+        # Only the current block can contribute evidence. Compare exact ids,
+        # including the previous copy, never text hashes or the prompt.
+        for lag in range(start, min(self.count // copies, self.count - minimum, 512) + 1):
             if ids[-1] != ids[-1 - lag] or ids[-8] != ids[-8 - lag]:
                 continue
-            match = max(self.minimum, 3 * lag)
+            match = max(minimum, (copies - 1) * lag)
             if ids[-match:] == ids[-match - lag:-lag]:
                 return lag
         return -1 if recurring else 0
 
 
-def repeated_prose(ids: list[int], lag: int, tokenizer) -> bool:
+def repeated_prose(ids: list[int], lag: int, tokenizer, count: int) -> bool:
     """Only paragraph loops, excluding lists of tokens, code, tables and structured data."""
     if lag < 24 or len(set(ids[-lag:])) < 16:
         return False
     block = tokenizer.decode(ids[-lag:])
     if "\n" not in block or any(ch in block for ch in "`{}<>|"):
         return False
+    if any(line.lstrip().startswith(("//", "#", "/*", "* ", "- ", "+ ")) for line in block.splitlines()):
+        return False
     words = {word.lower() for word in block.split() if word.isalpha()}
-    return len(words) >= 12 and any(c in block for c in ".!?")
+    sentences = sum(word.endswith((".", "!", "?")) for word in block.split())
+    if len(words) < 12 or not sentences:
+        return False
+    if sentences >= 2:
+        return True
+    # A shorter refrain needs a fourth copy in the same contiguous answer.
+    return count >= 4 * lag and ids[-4 * lag:-3 * lag] == ids[-lag:]
