@@ -14,7 +14,7 @@ constexpr int32_t fence = 71093, space_fence = 52451;
 constexpr size_t history = 1536, region = 192, width = 8;
 constexpr size_t maximum = history + region - width;
 constexpr size_t buckets = 512;
-enum class Trigger { none, periodic, cycle, dense, recurring, landmark, length };
+enum class Trigger { none, periodic, dense, recurring, landmark, length };
 
 inline bool is_fence(int32_t id) { return id == fence || id == space_fence; }
 inline bool stopped(int32_t id) { return id == close || id == tool; }
@@ -22,7 +22,6 @@ inline bool stopped(int32_t id) { return id == close || id == tool; }
 inline const char* name(Trigger t) {
     switch (t) {
     case Trigger::periodic: return "periodic";
-    case Trigger::cycle: return "cycle";
     case Trigger::dense: return "dense";
     case Trigger::recurring: return "recurring";
     case Trigger::landmark: return "landmark";
@@ -125,35 +124,6 @@ inline Trigger classify(const int32_t* ids, size_t total, int64_t produced,
     if (fenced) return Trigger::none;
     if (cap || !start) return candidate;
     return detect(generated + start, n - start);
-}
-
-// 502 can lock onto a whole paragraph. Look for an exact second copy of a long
-// block or at least 64 matching tokens for a shorter period. Exclude the prompt,
-// answer, tool arguments and the contents of a single code fence. A cycle that
-// repeats whole fenced blocks is still a loop. A match changes only the draw
-// policy for the rest of this slot's request, never its text or token budget.
-inline Trigger classify_502(const int32_t* ids, size_t total, int64_t produced, int32_t anchor) {
-    if (!ids || produced < 66 || uint64_t(produced) > total || stopped(anchor) || is_fence(anchor))
-        return Trigger::none;
-    const size_t n = size_t(produced - 1);
-    const int32_t* generated = ids + total - n;
-    if (generated[-1] != open) return Trigger::none;
-    const int32_t* end = ids + total;
-    for (size_t lag = 1; lag <= 512 && lag * 2 <= n; ++lag) {
-        const size_t match = std::max<size_t>(64, lag);
-        if (match + lag > n) break;
-        if (end[-1] != *(end - lag - 1) ||
-            std::memcmp(end - match, end - match - lag, match * sizeof(*ids))) continue;
-        bool fenced = false;
-        for (auto p = generated; p != end; ++p) {
-            if (stopped(*p)) return Trigger::none;
-            if (is_fence(*p)) fenced = !fenced;
-        }
-        if (!fenced) return Trigger::cycle;
-        break;
-    }
-    // The existing detector also recognizes variations on a repeated plan.
-    return classify(ids, total, produced, 0, anchor);
 }
 
 }  // namespace basalt::models::qwen4exp::draft_guard

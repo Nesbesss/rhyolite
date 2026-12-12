@@ -726,8 +726,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "max_tokens")
     ap.add_argument("--thinking-loop-tokens", type=budget_count, default=256, metavar="N",
                     help="end the thinking and let the model answer when it repeats one token this many times in a "
-                         "row inside the thinking. On sampled 502 also check for recurring plans and repeated "
-                         "paragraphs, including visible prose (0 = disable server repetition checks)")
+                         "row inside the thinking (0 = never)")
     ap.add_argument("--force-call-on-reopen", action="store_true", default=False,
                     help="for models that think in blocks: when tools are offered and the model opens a second thinking "
                          "block before saying anything or calling a tool, close it and force a call, as tool_choice "

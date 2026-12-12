@@ -1,6 +1,6 @@
 // The flags Flash-Next takes on top of the common ones.
 #include "models/qwen4exp/adapter.hpp"
-#if defined(RHYOLITE_SAMPLER_PROTECTED) || defined(RHYOLITE_SAMPLER_502)
+#if defined(RHYOLITE_SAMPLER_PROTECTED)
 #include "serve/draft_guard.hpp"
 #endif
 
@@ -161,9 +161,6 @@ std::optional<int> finish_flags(Options& o) {
     exp.try_emplace("dflash_temp_scale", 0.20);
     exp.try_emplace("cum_scale", 0.30);
     o.lossy.push_back({"sampler-502", "502 sampling changes draft acceptance and can amplify repetition"});
-    o.draft_guard = [](const int32_t* ids, std::size_t total, int64_t produced, int32_t anchor) {
-        return draft_guard::name(draft_guard::classify_502(ids, total, produced, anchor));
-    };
 #elif defined(RHYOLITE_SAMPLER_PROTECTED)
     auto& exp = basalt::core::diagnostics().exp;
     exp.try_emplace("dflash_temp_scale", 0.45);

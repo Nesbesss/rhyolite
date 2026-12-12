@@ -20,7 +20,7 @@ This session averaged **466.4 tok/s** across 937,404 decoded tokens, including r
 | --- | --- | ---: |
 | **Saved** (default) | Preserves the target distribution. | 16/16 |
 | **Protected** | Keeps the top choice first on eligible rows and watches for repeated reasoning. | 16/16 |
-| **502** | Accepts more draft tokens. Can repeat text or miss tool calls. | 13/16 before loop protection |
+| **502** | Accepts more draft tokens. Can repeat text or miss tool calls. | 13/16 |
 
 Both experiments change token probabilities. The checks come from a separate 24-turn Claude Code and Pi replay. In that replay, six repetitive turns accounted for 91.6% of the 502 build’s tokens. [Compare programming, math, agent checks and BF16 agreement](docs/precision/rhyolite-samplers.md#measured-pilot).
 

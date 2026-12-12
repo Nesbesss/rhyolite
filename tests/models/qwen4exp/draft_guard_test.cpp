@@ -110,37 +110,4 @@ int main() {
     v.insert(v.end(), 512, 40);
     assert(!active());
     std::printf("verified prompt boundary, close/tool anchors, code fences and optional cap\n");
-
-    auto fast = [&](int32_t anchor = 7) {
-        return guard::classify_502(v.data(), v.size(), v.size() - base + 1, anchor);
-    };
-    assert(guard::classify_502(nullptr, 1, 1, 0) == guard::Trigger::none);
-    assert(guard::classify_502(v.data(), v.size(), INT64_MAX, 0) == guard::Trigger::none);
-    for (size_t lag : {1u, 24u, 51u, 150u, 237u, 512u}) {
-        v.resize(base);
-        const size_t threshold = lag + std::max<size_t>(lag, 64);
-        for (size_t i = 0; i < threshold; ++i) v.push_back(int32_t(i % lag));
-        assert(fast() == guard::Trigger::cycle);
-        for (auto id : {guard::close, guard::tool, guard::fence}) assert(fast(id) == guard::Trigger::none);
-        v[base - 1] = guard::close;
-        assert(fast() == guard::Trigger::none);
-        v[base - 1] = guard::open;
-        v.pop_back();
-        assert(fast() != guard::Trigger::cycle);
-    }
-    for (auto marker : {guard::close, guard::tool, guard::space_fence}) {
-        v.resize(base);
-        v.push_back(marker);
-        v.insert(v.end(), 600, 99);
-        assert(fast() == guard::Trigger::none);
-    }
-    v.resize(base);
-    for (int i = 0; i < 4; ++i) {
-        v.push_back(guard::fence);
-        v.insert(v.end(), 48, 23);
-        v.push_back(guard::space_fence);
-        v.push_back(17);
-    }
-    assert(fast() == guard::Trigger::cycle);
-    std::printf("verified 502 cycle lengths, whole code blocks and slot boundaries\n");
 }
