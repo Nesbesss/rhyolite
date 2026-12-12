@@ -8,6 +8,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
@@ -109,6 +110,13 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.win[0] = sl.x;
     std::copy(w.from_sfx ? sl.sbuf : sl.dr, (w.from_sfx ? sl.sbuf : sl.dr) + (T - 1), w.win.begin() + 1);
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+    // slot_set_sampling installs the next request's own draw policy when the slot is reused.
+    if (o.draft_guard && sp.draw_drafts && !sp.greedy && sp.temperature > 0.f) {
+        if (const char* reason = o.draft_guard(sl.ids.data(), sl.ids.size(), sl.produced, sl.x)) {
+            sp.draw_drafts = false;
+            basalt::log::info("rhyolite", "normal target draws from token %lld (%s)", (long long) sl.produced, reason);
+        }
+    }
     bool grammar_added = false;
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {

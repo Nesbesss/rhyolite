@@ -112,17 +112,15 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/engine_flags.cmake)
 
 # Compile one draw law per binary. Keep experiments isolated from multi-model builds.
-set(RHYOLITE_SAMPLER "saved" CACHE STRING "Draft sampling policy: saved or 502")
-set_property(CACHE RHYOLITE_SAMPLER PROPERTY STRINGS saved 502)
+set(RHYOLITE_SAMPLER "saved" CACHE STRING "Draft sampling policy: saved, 502 or protected")
+set_property(CACHE RHYOLITE_SAMPLER PROPERTY STRINGS saved 502 protected)
 if(NOT RHYOLITE_SAMPLER STREQUAL "saved")
-  if(NOT RHYOLITE_SAMPLER STREQUAL "502")
-    message(FATAL_ERROR "RHYOLITE_SAMPLER must be saved or 502")
+  if(NOT RHYOLITE_SAMPLER MATCHES "^(502|protected)$")
+    message(FATAL_ERROR "RHYOLITE_SAMPLER must be saved, 502 or protected")
   endif()
   if(NOT BASALT_MODELS STREQUAL "qwen4exp")
     message(FATAL_ERROR "Experimental samplers require -DBASALT_MODELS=qwen4exp")
   endif()
-  set_property(SOURCE src/kernels/cuda/sampler.cu tests/kernels/sampler_parity.cpp
-               src/models/qwen4exp/flags.cpp APPEND PROPERTY COMPILE_DEFINITIONS RHYOLITE_SAMPLER_502)
 endif()
 
 # The application manifest, for every program that names a file path in its command line. Windows decodes argv and

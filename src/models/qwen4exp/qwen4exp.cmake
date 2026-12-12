@@ -1,5 +1,22 @@
 # QFN (Qwen3.8-Flash-Next) targets. Per-file flags (--use_fast_math) are set in CMakeLists.txt by source path.
 
+if(NOT RHYOLITE_SAMPLER STREQUAL "saved")
+  string(TOUPPER "${RHYOLITE_SAMPLER}" _sampler)
+  set_property(SOURCE src/kernels/cuda/sampler.cu tests/kernels/sampler_parity.cpp
+               src/models/qwen4exp/flags.cpp APPEND PROPERTY COMPILE_DEFINITIONS "RHYOLITE_SAMPLER_${_sampler}")
+  if(RHYOLITE_SAMPLER STREQUAL "protected")
+    # Keep control tokens on the original distribution. The interval belongs to this tokenizer.
+    set_property(SOURCE src/kernels/cuda/sampler.cu tests/kernels/sampler_parity.cpp
+                 APPEND PROPERTY COMPILE_DEFINITIONS RHYOLITE_RESERVED_BEGIN=248044 RHYOLITE_RESERVED_END=248320)
+  endif()
+endif()
+
+if(BUILD_TESTING)
+  add_executable(qwen4exp_draft_guard_test tests/models/qwen4exp/draft_guard_test.cpp)
+  target_include_directories(qwen4exp_draft_guard_test PRIVATE src)
+  basalt_cpu_test(NAME qwen4exp_draft_guard_test COMMAND qwen4exp_draft_guard_test)
+endif()
+
 # The model's CUDA kernels: GDN, gated residual, QSA, heads, router, shared expert, verify, KV, control vectors.
 add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/ngram.cpp

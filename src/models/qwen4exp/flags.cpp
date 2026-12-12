@@ -1,5 +1,8 @@
 // The flags Flash-Next takes on top of the common ones.
 #include "models/qwen4exp/adapter.hpp"
+#if defined(RHYOLITE_SAMPLER_PROTECTED)
+#include "serve/draft_guard.hpp"
+#endif
 
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
@@ -158,6 +161,15 @@ std::optional<int> finish_flags(Options& o) {
     exp.try_emplace("dflash_temp_scale", 0.20);
     exp.try_emplace("cum_scale", 0.30);
     o.lossy.push_back({"sampler-502", "502 sampling changes draft acceptance and can amplify repetition"});
+#elif defined(RHYOLITE_SAMPLER_PROTECTED)
+    auto& exp = basalt::core::diagnostics().exp;
+    exp.try_emplace("dflash_temp_scale", 0.45);
+    exp.try_emplace("cum_scale", 0.35);
+    o.lossy.push_back({"sampler-protected", "protected sampling changes token probabilities on eligible draft rows"});
+    o.draft_guard = [](const int32_t* ids, std::size_t total, int64_t produced, int32_t anchor) {
+        static const auto limit = (int64_t) basalt::core::exp_flag("relax_limit", 0.);
+        return draft_guard::name(draft_guard::classify(ids, total, produced, limit, anchor));
+    };
 #endif
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");

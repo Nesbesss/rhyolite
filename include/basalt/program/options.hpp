@@ -1,6 +1,7 @@
 // basalt/program/options.hpp - the `basalt generate` flag set, resolved into one struct.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -116,6 +117,8 @@ struct CommonOptions {
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = 3;
+    /// Optional model-specific check on the slot's emitted suffix. A reason disables drawn drafts for this request.
+    const char* (*draft_guard)(const int32_t* ids, std::size_t total, int64_t produced, int32_t anchor) = nullptr;
     /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.
