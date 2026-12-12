@@ -30,6 +30,9 @@
 // logits sorted in the selection order (`sampler_wide_keys_kernel`, a radix sort), then `sampler_wide_tail_kernel`,
 // the same arithmetic over the sorted list.
 #include "basalt/kernels/sampler.hpp"
+#if defined(RHYOLITE_SAMPLER_502)
+#include "basalt/kernels/sampler_502.hpp"
+#endif
 #include "basalt/core/diag.hpp"
 #include "philox.cuh"
 
@@ -499,11 +502,12 @@ __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams&
     for (int i = 0; i < n; ++i)
         if (ids[i] == d) { pd = prob(i); break; }
     const double qd = q_of(d, n);
-#if defined(RHYOLITE_SAMPLER_502)
-    // Keep every drawn proposal in the filtered target support. Rejections still use the original residual.
-    if (pd > 0.0 && qd > 0.0) return d;
-#else
     const float keep = philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep);
+#if defined(RHYOLITE_SAMPLER_502)
+    // Discount only the excess proposal mass so even a point proposal can yield to the residual.
+    if (pd > 0.0 && qd > 0.0 &&
+        (pd >= qd || (double) keep * (pd + kSampler502Correction * (qd - pd)) < pd)) return d;
+#else
 #if defined(RHYOLITE_SAMPLER_PROTECTED)
     const int token = protected_pick(ids, prob, q_of, n, p, t, pick, d, pd, qd, keep);
     if (token >= 0) return token;

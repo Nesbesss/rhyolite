@@ -9,6 +9,9 @@
 // DIFFER - then requires the kernel to agree with the specified one.  Without the first half, the test would pass
 // against either order.
 #include "basalt/kernels/sampler.hpp"
+#if defined(RHYOLITE_SAMPLER_502)
+#include "basalt/kernels/sampler_502.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -149,11 +152,11 @@ struct PhiloxRound {
     }
 };
 
-float host_philox_uniform(uint64_t seed, uint64_t counter) {
+float host_philox_uniform(uint64_t seed, uint64_t counter, uint32_t purpose = 0u) {
     uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
     uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
     PhiloxRound r{c0, c1, c2, c3};
-    for (int i = 0; i < 10; ++i) r.step((uint32_t) i, 0u);
+    for (int i = 0; i < 10; ++i) r.step((uint32_t) i, purpose);
     return (float) (c0 >> 8) * (1.0f / 16777216.0f);
 }
 
@@ -1042,6 +1045,15 @@ int dist_loop() {
     return 0;
 }
 
+#if defined(RHYOLITE_SAMPLER_502)
+// Independent acceptance probability using the convex mixture of target and proposal.
+double accept_502(double p, double q) {
+    constexpr double c = basalt::kernels::kSampler502Correction;
+    if (q <= 0.0) return 0.0;
+    return p >= q ? 1.0 : p / ((1.0 - c) * p + c * q);
+}
+#endif
+
 }  // namespace
 
 // ---- drawn drafts (speculative sampling): by default, rows that carry a draft drawn from a proposal q keep it by min(1, p / q), else
@@ -1137,18 +1149,20 @@ int drawn_parity() {
         }
         if (pin < 0.999) { std::printf("drawn: the test's ids hold only %.4f of p\n", pin); ++bad; continue; }
 #if defined(RHYOLITE_SAMPLER_502)
-        // Each in-support proposal contributes its full q mass. Only the rejected mass draws from (p-q)+.
+        // Direct mass is q times acceptance. Spread all rejected mass over the original (p-q)+.
+        std::vector<double> direct(pw.size());
         double residual = 0.0;
         keep_want = 0.0;
         for (size_t i = 0; i < pw.size(); ++i) {
             const double q = i < qp.size() ? qp[i] : 0.0;
-            if (pw[i] > 0.0) keep_want += q;
+            direct[i] = q * accept_502(pw[i], q);
+            keep_want += direct[i];
             residual += std::max(0.0, pw[i] - q);
         }
         for (size_t i = 0; i < pw.size(); ++i) {
             const double q = i < qp.size() ? qp[i] : 0.0;
             const double tail = residual > 0.0 ? std::max(0.0, pw[i] - q) / residual : pw[i];
-            pw[i] = (pw[i] > 0.0 ? q : 0.0) + (1.0 - keep_want) * tail;
+            pw[i] = direct[i] + (1.0 - keep_want) * tail;
         }
 #elif defined(RHYOLITE_SAMPLER_PROTECTED)
         if (variant == standard || variant == confident) {
@@ -1230,6 +1244,43 @@ int drawn_parity() {
                     keep_want, ok ? "" : "  FAIL");
         bad += ok ? 0 : 1;
     }
+#if defined(RHYOLITE_SAMPLER_502)
+    // A point proposal must sometimes yield to the other target token, even with no mass outside P.
+    // In the last two rows Q lies outside P. A draft with p=0 or q=0 must draw from the residual P.
+    constexpr double p0 = 0.789;
+    constexpr int point_rows = rows - 2;
+    constexpr uint32_t keep_stream = 2u;  // kPhiloxKeep
+    basalt::kernels::SamplerParams p;
+    p.top_k = 2; p.top_p = 1.f; p.draw_drafts = true;
+    p.seed = 99; p.counter = 24569;  // includes a keep draw above 0.9999 and one below 0.03
+    p.q_ids = dq; p.q_p = dqp; p.q_n = Q; p.drafts = dd; p.n_drawn = rows;
+    std::vector<int> dr(rows, top[0]), want(rows), out(rows);
+    dr[point_rows] = top[2];
+    dr[point_rows + 1] = top[1];
+    std::fill(l.begin(), l.end(), -10.f);
+    std::fill(hp.begin(), hp.end(), 0.f);
+    for (int t = 0; t < rows; ++t) {
+        l[(size_t) t * vocab + top[0]] = 0.f;
+        l[(size_t) t * vocab + top[1]] = (float) std::log((1.0 - p0) / p0);
+        hp[t * Q + (t < point_rows ? 0 : 2)] = 1.f;
+        const bool first = t < point_rows ? host_philox_uniform(p.seed, p.counter + t, keep_stream) < accept_502(p0, 1.0)
+                                          : host_philox_uniform(p.seed, p.counter + t) < p0;
+        want[t] = first ? top[0] : top[1];
+    }
+    check(cudaMemcpy(dl, l.data(), l.size() * sizeof(float), cudaMemcpyHostToDevice), "point logits");
+    check(cudaMemcpy(dqp, hp.data(), hp.size() * sizeof(float), cudaMemcpyHostToDevice), "point q");
+    check(cudaMemcpy(dd, dr.data(), rows * sizeof(int), cudaMemcpyHostToDevice), "point drafts");
+    for (const int split : {0, 1, 2}) {
+        basalt::kernels::sample_tokens_split(split, dl, rows, vocab, nullptr, 0, p, dout, nullptr, 0, nullptr, nullptr);
+        check(cudaMemcpy(out.data(), dout, rows * sizeof(int), cudaMemcpyDeviceToHost), "point out");
+        const int kept = (int) std::count(out.begin(), out.begin() + point_rows, top[0]);
+        const bool ok = out == want && kept > 0 && kept < point_rows &&
+                        out[point_rows] != dr[point_rows] && out[point_rows + 1] != dr[point_rows + 1];
+        std::printf("drawn: point proposal split %d kept %d/%d, two ineligible drafts%s\n",
+                    split, kept, point_rows, ok ? "" : "  FAIL");
+        bad += ok ? 0 : 1;
+    }
+#endif
     cudaFree(dl); cudaFree(dq); cudaFree(dqp); cudaFree(dd); cudaFree(dout); cudaFree(dquery); cudaFree(dprob); cudaFree(dtop);
     return bad;
 }
