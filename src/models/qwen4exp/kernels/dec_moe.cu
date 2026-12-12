@@ -5,5 +5,6 @@
 #include "dec_moe_prelude.cuh"
 #include "dec_moe_peer.hpp"
 #include "dec_moe_vram.hpp"
+#include "dec_moe_nvfp4.cuh"
 #include "dec_moe_kernels.cuh"   // route, stage, wait and the tests
 #include "dec_moe_host.cuh"   // the launchers

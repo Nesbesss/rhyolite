@@ -13,13 +13,43 @@ void dec_moe_route(const DmRouteArgs& a, void* stream) {
     const dim3 grid((unsigned) dec_moe_route_blocks(a.n_tok, a.n_embd));
     const bool split8 = a.n_embd == 2048 && a.n_expert == 256 && a.k == 8 && a.n_tok >= 1 && a.n_tok <= 8 &&
                         a.res1 == nullptr && a.n_x == 0 && a.sh_gw == nullptr;
-    if (split8 && a.mode == 1)
+    if (a.mode == 3 && !split8) {
+        basalt::log::error("basalt", "dec_moe_route: packed NVFP4 rows require the short single-card plan");
+        std::exit(1);
+    }
+    if (split8 && (a.mode == 1 || a.mode == 3))
         dm_route8_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
     else if (split8 && a.mode == 2)
         dm_publish8_kernel<<<std::min(32u, grid.x - 1u), kDmThreads, 0, (cudaStream_t) stream>>>(a);
     else
         dm_route_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
     check("dec_moe_route");
+}
+
+bool dec_moe_nvfp4_ok(const NativeExpertLayout& L) {
+    return L.gu_type == 40 && L.up_type == 40 && L.d_type == 40 && L.n_embd == 2048 && L.n_ff == 512 &&
+           !L.gelu && L.swiglu_limit == 0.f && L.gate_softcap == 0.f && L.up_softcap == 0.f &&
+           native_grouped_gu2() >= 2 && !native_grouped_v1() && !iq_old_kernels() && native_expert_phase() == 0;
+}
+
+void dec_moe_nvfp4(const NativeExpertLayout& L, const DmPlan* plan, const void* rows, void* scratch, float* out,
+                   int cap, void* stream) {
+    if (!dec_moe_nvfp4_ok(L) || cap <= 0 || cap > 64) {
+        basalt::log::error("basalt", "dec_moe_nvfp4: invalid layout or capacity %d", cap);
+        std::exit(1);
+    }
+    const auto s = (cudaStream_t) stream;
+    float* gate = (float*) scratch;
+    float* up = gate + cap * 512;
+    auto* hq = (block_q8_1*) (gate + 3 * cap * 512);
+    dm_nvfp4_gate_up<<<dim3(128, cap), 256, 0, s>>>(plan, (const DmAct2048*) rows, L, gate, up);
+    check("dec_moe_nvfp4/gu");
+    launch_dependent(swiglu_q8_1_entries_pdl_kernel, dim3(2 * cap), s, (const float*) gate, (const float*) up,
+                     plan->start, plan->counts, 512, hq);
+    check("dec_moe_nvfp4/swiglu");
+    launch_dependent(native_down_sub8_kernel<40, true, 32>, dim3(64, cap), s, plan->ptr, plan->start, plan->counts,
+                     plan->dst, hq, L, out);
+    check("dec_moe_nvfp4/down");
 }
 
 bool dec_moe_glue_ok(const NativeExpertLayout& L) {

@@ -140,7 +140,8 @@ __global__ void __launch_bounds__(kDmThreads) dm_route8_kernel(DmRouteArgs a) {
         dm_plan8(a, tid);
     } else {
         const int i = (int(blockIdx.x) - 1) * kDmThreads + tid;
-        q8_1_store(a.x[i], (block_q8_1*) a.xq, i);
+        if (a.mode == 3) dm_store2048(a.x[i], (DmAct2048*) a.xq, i);
+        else q8_1_store(a.x[i], (block_q8_1*) a.xq, i);
     }
 }
 

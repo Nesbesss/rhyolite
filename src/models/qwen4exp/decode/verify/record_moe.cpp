@@ -131,6 +131,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             v_.landed_glue_ = false;
             dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
                          (int) cap);
+        } else if (packed_nvfp4) {
+            v_.landed_glue_ = false;
+            dec_moe_nvfp4(L, P, gx, v_.hit_scratch_, parts_out, (int) cap, cs);
         } else {
             v_.landed_glue_ = false;
             native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
