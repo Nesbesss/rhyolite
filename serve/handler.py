@@ -1004,7 +1004,7 @@ def make_handler(target: Service | Router):
                                                   "and /v1/messages"}})
 
         def _openai(self, req):
-            messages, tools, kw = openai_to_messages(req)
+            messages, tools, kw = openai_to_messages(req, late_system=self.svc.dialect.late_system)
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
             check_format(req.get("response_format"))
             self.svc.require_grammar(req.get("response_format"))
@@ -1157,7 +1157,7 @@ def make_handler(target: Service | Router):
 
         def _responses_prepare(self, req):
             responses_api.check_request(req)
-            messages = responses_api.input_messages(req)
+            messages = responses_api.input_messages(req, late_system=self.svc.dialect.late_system)
             tools, names, skipped = responses_api.request_tools(req)
             try:
                 tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
@@ -1491,20 +1491,22 @@ def make_handler(target: Service | Router):
         def _apply_template(self, req):
             """llama.cpp's /apply-template: render the chat template for `messages` (and optional `tools`,
             `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
-            messages, tools, kw = openai_to_messages(req)
+            messages, tools, kw = openai_to_messages(req, late_system=self.svc.dialect.late_system)
             tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
             prompt = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))[0]
             self._json(200, {"prompt": prompt})
 
         def _count_tokens(self, req):
             """Anthropic's token count: the rendered, tokenized prompt, without running the model."""
-            messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
+            messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked,
+                                                       late_system=self.svc.dialect.late_system)
             tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
             stop_strings(req)                                 # same 400 as the request itself
             self._json(200, {"input_tokens": len(self.svc.encode_prompt(messages, tools, kw))})
 
         def _anthropic(self, req):
-            messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
+            messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked,
+                                                       late_system=self.svc.dialect.late_system)
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
             max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
             response_format = anthropic_format(req)            # structured outputs

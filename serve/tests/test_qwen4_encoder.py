@@ -2,6 +2,7 @@
 file is the reference's byte for byte and token for token (message text is data there, so a control tag in it is text,
 and the model's tokenizer reads each segment on its own, so no BPE piece spans two); the reply is parsed as the
 reference parser reads it. Text only: no engine, no pack. Regenerate the golden file with tools/qwen4_golden.py."""
+import http.client
 import json
 import sys
 import threading
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from serve.engine.mock import MockEngine
 from serve.frontend import TemplateRequestError, openai_to_messages
+from serve.handler import serve
 from serve.models import CHAT_PROTOCOL_KEY, dialect_for
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, Qwen4Template
@@ -40,10 +42,10 @@ def bpe():
     return ST.Tokenizer(tokens, merges, [1] * (len(tokens) - len(Tok.SPECIALS)) + [3] * len(Tok.SPECIALS), pre="qwen4")
 
 
-def service(tok=None):
+def service(tok=None, script="x"):
     tok = tok or Tok()
     dialect = Qwen4()
-    return Service(MockEngine(tok, "x", max_context=4096), tok, dialect.template(""), model_name="q4", dialect=dialect)
+    return Service(MockEngine(tok, script, max_context=4096), tok, dialect.template(""), model_name="q4", dialect=dialect)
 
 
 def reference_ids(tok, segments):
@@ -60,7 +62,7 @@ class PromptTest(unittest.TestCase):
         for case in GOLDEN["render"]:
             with self.subTest(case["name"]):
                 req = case["request"]
-                messages, tools, kwargs = openai_to_messages(req)
+                messages, tools, kwargs = openai_to_messages(req, late_system=svc.dialect.late_system)
                 want = "".join(text for text, _ in case["segments"])
                 kwargs = svc.thinking_kwargs(kwargs)
                 if not case["generation_prompt"]:
@@ -83,6 +85,71 @@ class PromptTest(unittest.TestCase):
         for word in ("plain", "system", "reasoning", "tools", "parallel", "effort", "thinking", "image", "video", "control tokens",
                      "ending in a newline", "ending in spaces", "ending in a space"):
             self.assertIn(word, names)
+
+
+class InlineSystemTest(unittest.TestCase):
+    """A client's environment update between tool calls belongs to the same user task."""
+    @classmethod
+    def setUpClass(cls):
+        cls.svc = service(script="</think>ok")
+        cls.svc.preserve_reasoning = False
+        cls.httpd = serve(cls.svc, port=0)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.httpd.router.stop()
+
+    def post(self, path, body):
+        c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=30)
+        try:
+            c.request("POST", path, json.dumps({"model": "q4", **body}), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            out = json.loads(r.read())
+            self.assertEqual(r.status, 200, out)
+            return out
+        finally:
+            c.close()
+
+    def test_messages_count_and_generation_keep_the_active_turn(self):
+        body = {"system": "instructions", "max_tokens": 64, "messages": [
+            {"role": "user", "content": "check both"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "active plan"},
+                {"type": "tool_use", "name": "lookup", "id": "a", "input": {"id": 1}},
+                {"type": "tool_use", "name": "lookup", "id": "b", "input": {"id": 2}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "b", "content": "second"},
+                {"type": "tool_result", "tool_use_id": "a", "content": "first"}]},
+            {"role": "system", "content": [{"type": "text", "text": "environment update"}]},
+        ]}
+
+        def generate():
+            count = self.post("/v1/messages/count_tokens", body)["input_tokens"]
+            self.post("/v1/messages", body)
+            self.assertEqual(count, len(self.svc.engine.last_prompt))
+            return self.svc.tok.decode(self.svc.engine.last_prompt)
+
+        prompt = generate()
+        self.assertIn("<think>active plan</think>", prompt)
+        self.assertIn("<|im_start|>tool\nfirst\n<|im_end|>\n<|im_start|>tool\nsecond\n<|im_end|>\n"
+                      "<|im_start|>system\nenvironment update<|im_end|>\n<|im_start|>assistant\n<think>", prompt)
+        body["messages"].append({"role": "user", "content": "new task"})
+        self.assertNotIn("active plan", generate())
+        body["chat_template_kwargs"] = {"preserve_reasoning": True}
+        self.assertIn("<think>active plan</think>", generate())
+
+    def test_openai_developer_and_system_stay_in_place(self):
+        messages = [{"role": "user", "content": "check"}, {"role": "developer", "content": "one"},
+                    {"role": "system", "content": "two"}]
+        prompt = self.post("/apply-template", {"messages": messages})["prompt"]
+        self.assertIn("<|im_start|>user\ncheck<|im_end|>\n<|im_start|>system\none<|im_end|>\n"
+                      "<|im_start|>system\ntwo<|im_end|>", prompt)
+        for path, key in (("/v1/chat/completions", "messages"), ("/v1/responses", "input")):
+            with self.subTest(path=path):
+                self.post(path, {key: messages})
+                self.assertEqual(self.svc.tok.decode(self.svc.engine.last_prompt), prompt)
 
 
 class ReplyIdsTest(unittest.TestCase):

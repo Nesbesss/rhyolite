@@ -26,7 +26,7 @@ import time
 import uuid
 
 from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPROBS_KEY
-from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _late_system_to_user, _parts_of, effort_kwargs, stable_tool_order
+from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _parts_of, _template_roles, effort_kwargs, stable_tool_order
 
 ENCRYPTED_PREFIX = "basalt.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -158,7 +158,7 @@ def _tool_output(item, param):
     return out if isinstance(out, str) else _content(out, param + ".output")
 
 
-def input_messages(req: dict) -> list[dict]:
+def input_messages(req: dict, *, late_system: bool = False) -> list[dict]:
     """`instructions` + `input` -> the chat template's messages."""
     messages = []
     instructions = req.get("instructions")
@@ -241,13 +241,13 @@ def input_messages(req: dict) -> list[dict]:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
     _order_tool_results(messages)
-    # leading system/developer messages merge into one system message; later ones become user messages
+    # Leading system/developer messages merge into one system message.
     lead = 0
     while lead < len(messages) and messages[lead]["role"] == "system" and isinstance(messages[lead]["content"], str):
         lead += 1
     if lead > 1:
         messages[:lead] = [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:lead])}]
-    return _late_system_to_user(messages)
+    return _template_roles(messages, late_system)
 
 
 def _order_tool_results(messages):

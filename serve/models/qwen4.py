@@ -113,6 +113,7 @@ class Qwen4(Qwen):
     reasoning_close = "</think>"
     reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer.</think>"
     effort_turn = ""
+    late_system = True
     marked_controls = MARKED
     video_max_tokens = 12288    # the video processor's own budget (video_preprocessor_config.json's longest_edge)
 

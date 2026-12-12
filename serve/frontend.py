@@ -563,9 +563,11 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
     return "".join(out), spans
 
 
-def _late_system_to_user(messages: list[dict]) -> list[dict]:
-    """Turn system messages after the first into user messages in place; the template allows system only first,
-    and merging would change the prompt start and lose the cache."""
+def _template_roles(messages: list[dict], late_system: bool) -> list[dict]:
+    """Keep inline system updates distinct from user turns when the template supports them.
+    First-turn-only templates need them as user messages in place to keep the cached prefix."""
+    if late_system:
+        return messages
     return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
 
 
@@ -684,7 +686,7 @@ def _checked_tool_call(call: dict, label: str = "each tool call") -> dict:
     return {**call, "function": {"name": name, "arguments": args}}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, *, late_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
     for m in _object_list(req.get("messages"), "messages"):
@@ -746,7 +748,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     if kwargs.get("enable_thinking") is False:
         kwargs = {"enable_thinking": False}
     kwargs.update(preserve_kwargs(template_kw.get("preserve_reasoning")))
-    return _late_system_to_user(messages), tools, kwargs
+    return _template_roles(messages, late_system), tools, kwargs
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"
@@ -776,7 +778,8 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(s)
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, think_unasked: bool = True, *,
+                          late_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, tools, kwargs). `think_unasked`: a request that asks nothing about
     thinking gets the template default; False renders it without thinking."""
     messages = []
@@ -840,7 +843,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         kwargs["enable_thinking"] = False
     kwargs.update(preserve_kwargs(_template_options(req).get("preserve_reasoning")))
     _order_chat_tool_results(messages)
-    return _late_system_to_user(messages), tools, kwargs
+    return _template_roles(messages, late_system), tools, kwargs
 
 
 # ------------------------------------------------------------------------------------------------ output parser
