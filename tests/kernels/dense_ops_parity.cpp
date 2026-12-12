@@ -283,32 +283,35 @@ int main() {
         basalt::kernels::candidate_path(dlp, basalt::kernels::kLogprobStride, K, dh, dp, ds, R, da, P, dids, dconf, {}, S);
         auto ids = down(dids, P);
         auto conf = down(dconf, P);
-        int32_t prev = anchor;
-        int differ = 0;
-        std::vector<float> gc;
-        std::vector<double> wc;
-        for (int p = 0; p < P; ++p) {
-            double best = -1e300, z = 0;
-            int bk = 0;
-            std::vector<double> sc(K);
-            for (int k = 0; k < K; ++k) {
-                int32_t c;
-                std::memcpy(&c, &lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], 4);
-                double d = 0;
-                for (int r = 0; r < R; ++r) d += (double) fb(pred[(size_t) prev * R + r]) * h[(size_t) p * R + r] * fb(succ[(size_t) c * R + r]);
-                sc[(size_t) k] = lp[(size_t) p * basalt::kernels::kLogprobStride + 3 + 2 * k] + d;
-                if (sc[(size_t) k] > best) { best = sc[(size_t) k]; bk = k; }
+        auto check_cpu = [&](int top, const std::vector<int32_t>& gpu_ids, const std::vector<float>& gpu_conf) {
+            int32_t prev = anchor;
+            int differ = 0;
+            std::vector<float> gc;
+            std::vector<double> wc;
+            for (int p = 0; p < P; ++p) {
+                double best = -1e300, z = 0;
+                int bk = 0;
+                std::vector<double> sc(top);
+                for (int k = 0; k < top; ++k) {
+                    int32_t c;
+                    std::memcpy(&c, &lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], 4);
+                    double d = 0;
+                    for (int r = 0; r < R; ++r) d += (double) fb(pred[(size_t) prev * R + r]) * h[(size_t) p * R + r] * fb(succ[(size_t) c * R + r]);
+                    sc[(size_t) k] = lp[(size_t) p * basalt::kernels::kLogprobStride + 3 + 2 * k] + d;
+                    if (sc[(size_t) k] > best) { best = sc[(size_t) k]; bk = k; }
+                }
+                for (double v : sc) z += std::exp(v - best);
+                std::memcpy(&prev, &lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * bk], 4);
+                differ += prev != gpu_ids[(size_t) p];
+                prev = ids[(size_t) p];   // follow the GPU's path so one tie does not cascade
+                gc.push_back(gpu_conf[(size_t) p]);
+                wc.push_back(1.0 / z);
             }
-            for (double v : sc) z += std::exp(v - best);
-            std::memcpy(&prev, &lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * bk], 4);
-            differ += prev != ids[(size_t) p];
-            prev = ids[(size_t) p];   // follow the GPU's path so one tie does not cascade
-            gc.push_back(conf[(size_t) p]);
-            wc.push_back(1.0 / z);
-        }
-        std::printf("candidate_path          picks differing from the CPU walk: %d of %d\n", differ, P);
-        if (differ) ++fails;
-        report("candidate_path conf", gc, wc, 1e-4);
+            std::printf("candidate_path K=%2d     picks differing from the CPU walk: %d of %d\n", top, differ, P);
+            if (differ) ++fails;
+            report(top == 16 ? "candidate_walk16 conf" : "candidate_path conf", gc, wc, 1e-4);
+        };
+        check_cpu(K, ids, conf);
         // DFlash publishes the solo walk and each batch slice to mapped host memory.
         // Compare with the device results, including the offset and both guard rows.
         {
@@ -369,7 +372,36 @@ int main() {
             float* dq_p = nullptr;
             cudaMalloc(&dq_ids, (size_t) P * K * 4);
             cudaMalloc(&dq_p, (size_t) P * K * 4);
+            basalt::kernels::candidate_path(dlp, basalt::kernels::kLogprobStride, 16, dh, dp, ds, R, da, P,
+                                            dids, dconf, {}, S, nullptr, nullptr, dpairs);
+            check_cpu(16, down(dids, P), down(dconf, P));
             int bad = 0, cases = 0;
+            auto compare = [&](float* rows, int top, int32_t* anchor_d, basalt::kernels::CandidateDraw dr,
+                               float* us, float* cs) {
+                dr.q_ids = dq_ids;
+                dr.q_p = dq_p;
+                std::vector<int32_t> ri[2], rq[2];
+                std::vector<float> rc[2], rp[2];
+                for (int f = 0; f < 2; ++f) {
+                    const size_t size = (size_t) P * top;
+                    cudaMemset(dids, 0xee - f, P * 4);
+                    cudaMemset(dconf, 0xee - f, P * 4);
+                    cudaMemset(dq_ids, 0xee - f, size * 4);
+                    cudaMemset(dq_p, 0xee - f, size * 4);
+                    basalt::kernels::candidate_path(rows, basalt::kernels::kLogprobStride, top, dh, dp, ds, R,
+                                                    anchor_d, P, dids, dconf, dr, S, us, cs, f ? dpairs : nullptr);
+                    if (cudaStreamSynchronize(S) != cudaSuccess) std::exit(2);
+                    ri[f] = down(dids, P);
+                    rc[f] = down(dconf, P);
+                    rq[f] = down(dq_ids, size);
+                    rp[f] = down(dq_p, size);
+                }
+                const bool d = ri[0] != ri[1] || std::memcmp(rc[0].data(), rc[1].data(), P * 4) != 0 ||
+                               rq[0] != rq[1] || std::memcmp(rp[0].data(), rp[1].data(), rp[0].size() * 4) != 0;
+                if (d && bad < 5) std::printf("candidate_path pairs    case %d, top %d: FAIL\n", cases, top);
+                bad += d;
+                ++cases;
+            };
             for (int top : {K, 16})
                 for (int holes = 0; holes < 2; ++holes)
                     for (float temp : {0.0f, 0.8f}) {
@@ -386,29 +418,51 @@ int main() {
                         dr.temperature = temp;
                         dr.seed = 1234;
                         dr.pos0 = 99;
-                        dr.q_ids = dq_ids;
-                        dr.q_p = dq_p;
-                        std::vector<int32_t> ri[2], rq[2];
-                        std::vector<float> rc[2], rp[2];
-                        for (int f = 0; f < 2; ++f) {
-                            cudaMemset(dids, 0xff, P * 4);
-                            cudaMemset(dconf, 0xff, P * 4);
-                            cudaMemset(dq_ids, 0xff, (size_t) P * K * 4);
-                            cudaMemset(dq_p, 0xff, (size_t) P * K * 4);
-                            basalt::kernels::candidate_path(dlp2, basalt::kernels::kLogprobStride, top, dh, dp, ds, R, da, P,
-                                                            dids, dconf, dr, S, nullptr, nullptr, f ? dpairs : nullptr);
-                            ri[f] = down(dids, P);
-                            rc[f] = down(dconf, P);
-                            rq[f] = down(dq_ids, (size_t) P * top);
-                            rp[f] = down(dq_p, (size_t) P * top);
-                        }
-                        const bool d = ri[0] != ri[1] || std::memcmp(rc[0].data(), rc[1].data(), P * 4) != 0 ||
-                                       rq[0] != rq[1] || std::memcmp(rp[0].data(), rp[1].data(), rp[0].size() * 4) != 0;
-                        if (d) std::printf("candidate_path pairs    top %d holes %d temperature %.1f: FAIL\n", top, holes, temp);
-                        bad += d;
-                        ++cases;
+                        compare(dlp2, top, da, dr, nullptr, nullptr);
                         cudaFree(dlp2);
                     }
+            // The graph uses changing draw parameters. Cover ties, holes, empty rows and non-finite scores.
+            std::mt19937 local_rng(391);
+            std::normal_distribution<float> z0;
+            const float ts[] = {0.f, .5f, .8f, 1.f, 1.7f, .00001f};
+            const float ps[] = {0.f, .01f, .6f, .93f, .95f, .99999f, 1.f};
+            const float ms[] = {0.f, .008f, .13f, .75f, 1.f};
+            for (int iter = 0; iter < 1024; ++iter) {
+                std::vector<float> q = lp, cs(P), us(P);
+                for (int i = 0; i < P; ++i) {
+                    cs[i] = iter % 8 ? 0.1f * z0(local_rng) + 1.f : 0.f;
+                    us[i] = 0.4f + 0.05f * (local_rng() % 60);
+                    for (int k = 0; k < 16; ++k) {
+                        auto* r = q.data() + i * basalt::kernels::kLogprobStride + 2 + 2 * k;
+                        const bool missing = (iter % 3 && local_rng() % 5 == 0) || (!i && iter % 4 == 2);
+                        const int32_t tok = missing ? -1 : (int32_t) (local_rng() % V);
+                        std::memcpy(r, &tok, 4);
+                        r[1] = iter % 8 ? z0(local_rng) * (iter % 7 ? 2.f : 123.f) : (float) (k % 3);
+                        if (!(iter % 19) && !(k % 5)) r[1] = -INFINITY;
+                        if (!(iter % 71) && !(k % 4)) r[1] = NAN;
+                        if (!(iter % 73) && !(k % 7)) r[1] = INFINITY;
+                    }
+                }
+                auto* ai = up(std::vector<int32_t>{iter % 11 ? anchor : -1});
+                auto *dl = up(q), *du = up(us), *dc = up(cs);
+                basalt::kernels::CandidateDrawDyn cfg;
+                cfg.temperature = ts[local_rng() % 6];
+                cfg.top_p = ps[local_rng() % 7];
+                cfg.min_p = ms[local_rng() % 5];
+                cfg.top_k = (int) (local_rng() % 26) - 3;
+                cfg.seed = (uint64_t) local_rng() << 32;
+                cfg.seed |= local_rng();
+                cfg.pos0 = local_rng();
+                auto* dd = up(std::vector{cfg});
+                basalt::kernels::CandidateDraw dr;
+                dr.dyn = dd;
+                compare(dl, 16, ai, dr, du, dc);
+                cudaFree(dd);
+                cudaFree(ai);
+                cudaFree(dl);
+                cudaFree(du);
+                cudaFree(dc);
+            }
             std::printf("candidate_path pairs    cases differing from the walk alone: %d of %d\n", bad, cases);
             if (bad) ++fails;
             {   // more positions than a grid's height: with a pair buffer it takes the walk alone, the same picks
@@ -466,21 +520,36 @@ int main() {
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0);
             cudaEventCreate(&e1);
-            for (int f = 0; f < 2; ++f) {
-                const int iters = 640;
-                for (int it = -NS; it < iters; ++it) {
-                    if (it == 0) cudaEventRecord(e0, S);
-                    basalt::kernels::candidate_path(blp + (size_t) ((it + NS) % NS) * P * basalt::kernels::kLogprobStride,
-                                                    basalt::kernels::kLogprobStride, BK, dh, bp, bs, R, da, P, dids, dconf, {},
-                                                    S, nullptr, nullptr, f ? bpairs : nullptr);
+            basalt::kernels::CandidateDrawDyn dm;
+            dm.top_k = 20;
+            dm.top_p = 0.95f;
+            dm.temperature = 1.f;
+            dm.seed = 12345;
+            auto* df = up(std::vector{dm});
+            for (int trial = 0; trial < 2; ++trial) {
+                basalt::kernels::CandidateDraw draw;
+                if (trial) draw.dyn = df;
+                for (int f = 0; f < 2; ++f) {
+                    const int iters = 640;
+                    for (int it = -NS; it < iters; ++it) {
+                        if (it == 0) cudaEventRecord(e0, S);
+                        basalt::kernels::candidate_path(blp + (size_t) ((it + NS) % NS) * P * basalt::kernels::kLogprobStride,
+                                                        basalt::kernels::kLogprobStride, BK, dh, bp, bs, R, da, P, dids, dconf, draw,
+                                                        S, nullptr, nullptr, f ? bpairs : nullptr);
+                    }
+                    cudaEventRecord(e1, S);
+                    cudaEventSynchronize(e1);
+                    float ms = 0;
+                    cudaEventElapsedTime(&ms, e0, e1);
+                    const double us = 1e3 * ms / iters;
+                    // Logical codebook bytes for one anchor, (P - 1) predecessor sets and P successor sets.
+                    const double bytes = (1 + (2 * P - 1) * BK) * R * sizeof(uint16_t);
+                    std::printf("  bench candidate_path K=%d R=%d P=%d vocab %d %s %s: %.2f us, %.2f GB/s (codebook)\n",
+                                BK, R, P, BV, trial ? "sample" : "greedy", f ? "pairs + walk" : "walk alone",
+                                us, bytes / (us * 1000.));
                 }
-                cudaEventRecord(e1, S);
-                cudaEventSynchronize(e1);
-                float ms = 0;
-                cudaEventElapsedTime(&ms, e0, e1);
-                std::printf("  bench candidate_path K=%d R=%d P=%d vocab %d %s: %.2f us per call\n", BK, R, P, BV,
-                            f ? "pairs + walk" : "walk alone", 1e3 * ms / iters);
             }
+            cudaFree(df);
             cudaEventDestroy(e0);
             cudaEventDestroy(e1);
             cudaFree(bp);
