@@ -1,41 +1,49 @@
-# Rhyolite
+<h1 align="center"><img src="assets/rhyolite-banner.png" alt="Rhyolite" width="100%"></h1>
 
-**Run Qwen4-35B-A3B locally at up to ~258–585 tokens/sec on a single RTX 50-series GPU — with 100% exact quality and ~5 GB RAM.**
+Run **Qwen4-35B-A3B** on one NVIDIA RTX 50-series GPU with up to 512K context. Rhyolite is a tuned fork of [Basalt](https://github.com/jesdga95/basalt) with OpenAI and Anthropic APIs and three sampler options for the same NVFP4 model pack.
 
-Rhyolite is a tuned fork of [Basalt](https://github.com/jesdga95/basalt) focused on getting the maximum possible speed out of **Qwen4-35B-A3B** on **NVIDIA RTX 50-series** graphics cards (like the RTX 5060 Ti 16 GB, 5070, 5080, and 5090).
+[Quick start](#quick-start-3-steps) · [Choose a sampler](#choose-a-sampler) · [Speed and quality](docs/precision/rhyolite-samplers.md) · [Tuning](TUNING.md)
 
-- **No quality loss:** Every answer is verified by the exact model — no shortcuts that make the model dumber.
-- **No custom model weights needed:** Uses the standard `.basalt` files directly (works with the official [Qwen4-35B-A3B](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) pack as well as compatible abliterated packs).
-- **Light on RAM & desktop-friendly:** Uses only **~5 GB of system RAM**, supports up to **512K context**, and leaves **~1+ GB of GPU memory free** so your desktop stays smooth.
+## Claude Code on the 502 build
 
----
+![One Claude Code session on an RTX 5060 Ti. Average decode was 466.4 tok/s over 68 requests, with a fastest full reply of 596.3 tok/s and an estimated two-second peak of 614 tok/s.](assets/rhyolite-claude-code.png)
 
-## Speed Benchmarks (RTX 5060 Ti 16 GB)
+This session averaged **466.4 tok/s** across 937,404 decoded tokens, including reasoning. Giving each request equal weight yields **391.5 tok/s**. Long replies drove most of the throughput. The largest prompt contained 447,019 tokens. See the [context breakdown and timing method](docs/precision/rhyolite-samplers.md#live-claude-code-session) for the full sample.
 
-Tested on a mid-range desktop (**RTX 5060 Ti 16 GB**, **Ryzen 5 5600**, **32 GB RAM**, **1 TB NVMe SSD**) with full elastic KV context enabled (up to **512K**). For context, **~250 tokens/sec is roughly 185 words per second** — faster than you can read.
+## Choose a sampler
+
+| Build | How it samples | Agent checks passed |
+| --- | --- | ---: |
+| **Saved** (default) | Preserves the target distribution. | 16/16 |
+| **Protected** | Keeps the top choice first on eligible rows and watches for repeated reasoning. | 16/16 |
+| **502** | Accepts more draft tokens. Can repeat text or miss tool calls. | 13/16 |
+
+Both experiments change token probabilities. The checks come from a separate 24-turn Claude Code and Pi replay. In that replay, six repetitive turns accounted for 91.6% of the 502 build’s tokens. The **823.75 tok/s** peak came from a separate greedy test repeating a single word. [Compare programming, math, agent checks and BF16 agreement](docs/precision/rhyolite-samplers.md#measured-pilot).
+
+<details>
+<summary>Earlier benchmarks with the official pack</summary>
+
+The following measurements used the original tuned build and the official [Qwen4-35B-A3B NVFP4 pack](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) on an RTX 5060 Ti 16 GB with a Ryzen 5 5600 and 32 GB RAM. This table predates the sampler pilot.
 
 | Everyday Task | Stock Basalt (`v0.7.0`) | **Rhyolite (Tuned)** | Speedup / Notes |
 |---|---:|---:|---|
-| **Coding Agents & Tool Use** *(multi-turn real work)* | 164 tok/s | **246–258 tok/s** *(peaks at 336)* | **+57% faster** than stock |
+| **Coding Agents & Tool Use** *(earlier multi-turn run)* | 164 tok/s | **246–258 tok/s** *(peaks at 336)* | **+57% faster** than stock |
 | **Reasoning & Math** *(step-by-step thinking)* | — | **376 tok/s** *(peaks at 401)* | Instant reasoning chains |
 | **Writing Code** | — | **278 tok/s** *(peaks at 283)* | ~200+ words/sec |
 | **Creative / General Writing** | — | **165–180 tok/s** | Smooth, natural prose |
 | **Huge Conversations (64K context)** | — | **211 tok/s** *(reads 64K in ~7 sec)* | Fast even on massive prompts |
 | **Ultra-Long Context (420K–480K)** | — | **148–164 tok/s** *(reads 412K in ~48 sec, up to 8.6K t/s)* | Full 512K partitioned top-k & 32K auto-chunk prefill |
-| **Fastest Burst** *(lists / repetitive text)* | — | **564–585 tok/s** | Peak hardware speed |
+| **Fastest Burst** *(lists / repetitive text)* | — | **564–585 tok/s** | Repetitive output |
 
-- **100% exact accuracy:** Matches stock Basalt quality (**94.4% top-token match** vs. full-size unquantized BF16; **97.8%** on reasoning and **97.6%** on code).
-- **Works with uncensored/abliterated builds too:** Compatible compact `.basalt` builds (such as OrcaRouter abliterated) run at virtually the exact same speed (**~256 tok/s** agentic, **585 tok/s** peak).
+The official pack's earlier raw top-token agreement with BF16 was 94.4% overall, 97.8% on reasoning and 97.6% on code. The pilot above uses different weights. See [the original benchmarks and kernel timings](BENCHMARKS.md) for the setup.
 
-> Want all the detailed numbers, stock-clock comparisons, and kernel timings? See **[BENCHMARKS.md](BENCHMARKS.md)**.
+</details>
 
 ---
 
-## Why Is It Faster? (Plain English)
+## How Rhyolite speeds up decoding
 
-Rhyolite speeds up the biggest bottlenecks of running a 35B model on a 16 GB card without changing the model's answers:
-
-1. **Smarter GPU memory caching:** Qwen4-35B is too big to fit all at once in 16 GB VRAM. Rhyolite learns which parts of the model you use most and keeps them on your GPU (**95–97% hit rate**), swapping new parts in silently in the background with no stutters.
+1. **Smarter GPU memory caching:** Qwen4-35B is too big to fit all at once in 16 GB VRAM. Rhyolite learns which parts of the model you use most and keeps them on your GPU, loading other experts on demand.
 2. **Faster final word selection:** Cuts the time spent scoring all 248,320 possible next words by **~25–28%** by quickly filtering out impossible words while still computing the exact score for every contender.
 3. **Faster multi-token drafting:** Predicts several words ahead at once using less GPU memory, freeing up room for ~195 extra model pieces directly on your graphics card.
 4. **Smooth 512K long conversations:** When a chat grows to 64K–512K tokens and needs more memory, Rhyolite quickly moves important model pieces inside GPU memory (~3 ms), scales its partitioned QSA top-k selector across the full 512K window, and unlocks 32K-token prefill chunks even in lean `--mmap-experts` mode (**+39–41% faster long-context prompt reading**).
@@ -61,6 +69,8 @@ cd rhyolite
 ./kit/build.sh
 ```
 
+To build an experiment alongside the default, run `./kit/build.sh --sampler protected` or `./kit/build.sh --sampler 502`. Each has its own output binary and learned expert profile.
+
 ### 2. Get the Qwen4-35B-A3B Model File
 ```bash
 mkdir -p models
@@ -71,6 +81,8 @@ hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir m
 ```bash
 ./kit/rhyolite-serve.sh --model models/Qwen4-35B-A3B-NVFP4.basalt
 ```
+For an experimental binary, add the same `--sampler protected` or `--sampler 502` to the launch command. Omit it to use the saved build. See [the sampler guide](docs/precision/rhyolite-samplers.md) for native CMake builds and tests.
+
 Open **`http://127.0.0.1:8080`** in your browser to chat, or point any OpenAI- or Anthropic-compatible app at **`http://127.0.0.1:8080/v1`**.
 
 - **Have extra RAM?** Add `--ram-mode max` to keep more of the model in RAM (+9.5 GB RAM) for a few extra percent speed.
