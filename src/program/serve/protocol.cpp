@@ -160,9 +160,40 @@ void Runtime::parking_admitted() {
                           (unsigned long long) parking_refusals.total());
 }
 
+bool Runtime::admit_after_writer(uint64_t need, uint64_t floor, basalt::core::Admission* why) {
+    if (!disk.enabled() || disk.queued_bytes() == 0) return false;
+    constexpr double kWaitMs = 10000;   // at most, for the images already queued
+    constexpr int kDrainedRounds = 15;  // rounds after the queue drains: its last image's memory goes just after it is written
+    const auto t0 = Clock::now();
+    const auto waited = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
+    int idle = 0;
+    while (waited() < kWaitMs && idle < kDrainedRounds && !stop_req.load() && !stdin_lost.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        basalt::core::progress_beat();
+        if (disk.queued_bytes() == 0 && ++idle == 1) basalt::platform::release_free_heap();
+        if (capture_admit(need, floor, why)) {
+            basalt::log::info("basalt serve", "conversation cache: RAM short until the disk writer was done: waited %.0f ms", waited());
+            return true;
+        }
+    }
+    return false;
+}
+
 bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes) {
     basalt::core::Admission a;
-    if (capture_admit(need, floor, &a)) {
+    bool admitted = capture_admit(need, floor, &a);
+    if (!admitted) {
+        // short of RAM: give the mapped experts view back and read the RAM again, as before a read from disk
+        // (request_restore.cpp), then wait for the disk writer, before a conversation is left out of the cache
+        basalt::platform::ram_guard_reclaim_now();
+        basalt::platform::release_free_heap();
+        admitted = capture_admit(need, floor, &a);
+        if (admitted)
+            basalt::log::info("basalt serve", "conversation cache: RAM short for %s %zu tokens; the mapped experts view "
+                              "given back, and it fits", what, tokens);
+        else admitted = admit_after_writer(need, floor, &a);
+    }
+    if (admitted) {
         parking_admitted();
         return true;
     }
