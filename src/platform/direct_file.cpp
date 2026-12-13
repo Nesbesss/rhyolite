@@ -259,6 +259,7 @@ void DirectFile::close() {
 
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
+bool DirectFile::view_reads_faster() const { return is_open() && !impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
@@ -445,6 +446,7 @@ void DirectFile::close() {
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
+bool DirectFile::view_reads_faster() const { return false; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {

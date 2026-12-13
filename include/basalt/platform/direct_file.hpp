@@ -41,6 +41,11 @@ public:
     /// Whether the open file is read around the file cache. False for `mapped_elsewhere` on Windows, or when Linux
     /// fell back to buffered reads after `O_DIRECT` returned `EINVAL`.
     bool bypasses_cache() const;
+    /// Whether the file's pages come in faster from a mapped view of it - a few threads each asking for a batch of
+    /// pages with `advise_willneed`, whose ranges are read side by side, then copying them out - than through `submit`.
+    /// True on Windows for a file opened `mapped_elsewhere`: its reads go through the file cache, where a read holds the
+    /// thread that issued it for its whole latency. False on Linux, whose reads are already in flight side by side.
+    bool view_reads_faster() const;
     uint64_t size() const;
     static constexpr uint32_t alignment() { return 4096; }
 

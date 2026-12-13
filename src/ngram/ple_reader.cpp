@@ -162,6 +162,118 @@ struct PleReader::Impl {
     };
     std::vector<Sent> sending;            // the worker's batch of slots being submitted
 
+    // THE TEAM, where `file` serves its pages slower than a view of the file does (DirectFile::view_reads_faster): a few
+    // sleeping threads share a request's pages; each asks for a handful in one advise_willneed (whose ranges are read
+    // side by side), then copies the rows out of the view.  The pages leave this process in bulk (drop_mapped_view),
+    // to the OS's cache, where a cached read would have left them too.  `mu` and `team_mu` are never held together.
+    static constexpr int kTeamThreads = 12;
+    std::optional<platform::MappedFile> view;
+    std::vector<std::thread> team;
+    std::mutex team_mu;                   // guards team_queue and team_stop
+    std::condition_variable team_cv;
+    std::deque<Job> team_queue;
+    bool team_stop = false;
+    size_t team_held = 0;                 // pages read through the view since it was last given back (`team_mu`)
+    bool team_dropping = false;           // one thread is giving them back
+
+    void team_push(std::vector<Job>& jobs) {
+        const size_t n = jobs.size();
+        {
+            std::lock_guard<std::mutex> lk(team_mu);
+            for (Job& j : jobs) team_queue.push_back(std::move(j));
+        }
+        const size_t wake = std::min(team.size(), (n + 3) / 4);
+        if (wake == team.size()) team_cv.notify_all();
+        else for (size_t i = 0; i < wake; ++i) team_cv.notify_one();
+    }
+
+    void team_loop() {
+        constexpr size_t kHeldMax = 32768;   // 128 MiB
+        std::vector<Job> mine;
+        std::vector<const void*> addr;
+        std::vector<uint64_t> size;
+        const uint8_t* const base = view->data();
+        std::unique_lock<std::mutex> lk(team_mu);
+        for (;;) {
+            team_cv.wait(lk, [&] { return team_stop || !team_queue.empty(); });
+            if (team_stop) return;
+            const size_t share = std::clamp<size_t>((team_queue.size() + team.size() - 1) / team.size(), 4, 8);
+            mine.clear();
+            while (mine.size() < share && !team_queue.empty()) {
+                mine.push_back(std::move(team_queue.front()));
+                team_queue.pop_front();
+            }
+            lk.unlock();
+            const double t0 = now_us();
+            addr.clear();
+            size.clear();
+            for (const Job& j : mine) {
+                addr.push_back(base + j.offset);
+                size.push_back(std::min<uint64_t>(PAGE, view->size() - j.offset));
+            }
+            platform::advise_willneed(addr.data(), size.data(), addr.size());
+            for (const Job& j : mine)
+                for (const Use& u : j.uses) std::memcpy(u.dst, base + j.offset + u.in_page, u.bytes);
+            const double t1 = now_us();
+            bool landed = false;
+            {
+                std::lock_guard<std::mutex> g(mu);
+                for (const Job& j : mine) {
+                    for (const Use& u : j.uses)
+                        if (u.bytes == row_bytes) cache.insert(u.row, u.dst);
+                    const auto it = tickets.find(j.ticket);
+                    if (it != tickets.end() && it->second.pending > 0 && --it->second.pending == 0) landed = true;
+                    record_latency(t1 - t0);
+                }
+                stats.reads += mine.size();
+                for (const uint64_t b : size) stats.bytes += b;
+                last_read_us = std::max(last_read_us, t0);
+            }
+            if (landed) signal_done();
+            lk.lock();
+            team_held += mine.size();
+            if (team_held >= kHeldMax && !team_dropping) {
+                // one walk over the table's range, beside the other threads' reads: a call per page would slow them
+                team_dropping = true;
+                team_held = 0;
+                lk.unlock();
+                (void) platform::drop_mapped_view(base, view->size(), table_offset, n_rows * (uint64_t) row_bytes);
+                lk.lock();
+                team_dropping = false;
+            }
+        }
+    }
+
+    /// Starts the team over a view of `path`.  False: no team, the reads go through `file` as before.
+    bool team_start(const std::string& path, int threads) {
+        std::string why;
+        view = platform::MappedFile::open_ro(path, &why);
+        if (!view) {
+            basalt::log::warn("basalt", "the n-gram table's reader team is off: %s", why.c_str());
+            return false;
+        }
+        team_stop = false;
+        try {
+            for (int i = 0; i < threads; ++i) team.emplace_back([this] { team_loop(); });
+        } catch (const std::exception&) {
+            team_end();
+            return false;
+        }
+        return true;
+    }
+
+    void team_end() {
+        {
+            std::lock_guard<std::mutex> lk(team_mu);
+            team_stop = true;
+            team_queue.clear();
+        }
+        team_cv.notify_all();
+        for (std::thread& t : team) t.join();
+        team.clear();
+        view.reset();
+    }
+
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * PAGE; }
     /// Tells collectors that a ticket may have completed or the reader failed (`mu` held or not).
     void signal_done() {
@@ -680,6 +792,9 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             return false;
         }
     }
+    if (impl_->file.view_reads_faster() && impl_->team_start(path, Impl::kTeamThreads))
+        basalt::log::info("basalt", "the n-gram table is read by a team of %d threads through a view of the model file",
+                          Impl::kTeamThreads);
     return true;
 }
 
@@ -742,6 +857,7 @@ void PleReader::lock_ram() {
 void PleReader::close() {
     Impl& m = *impl_;
     if (m.collapse_thread.joinable()) m.collapse_thread.join();   // before the table is released
+    m.team_end();
     if (m.worker.joinable()) {
         {
             std::lock_guard<std::mutex> lk(m.mu);
@@ -948,12 +1064,16 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         // after a read failed the reader takes no more work: these pages count as done (collect reports it)
         const bool failed = !m.error.empty();
         if (failed) ts.pending -= std::min<uint32_t>(ts.pending, (uint32_t) jobs.size());
-        else for (Job& j : jobs) m.queue.push_back(std::move(j));
+        else if (m.team.empty()) for (Job& j : jobs) m.queue.push_back(std::move(j));
         const bool any = !failed && !jobs.empty();
         if (failed) m.signal_done();
-        jobs.clear();
+        if (failed || m.team.empty()) jobs.clear();
         lk.unlock();
-        if (any) {
+        if (any && !m.team.empty()) {
+            m.team_push(jobs);
+            jobs.clear();
+            if (last && rearm) m.cv_work.notify_one();   // the keep-alive had lapsed: start it again
+        } else if (any) {
             m.cv_work.notify_one();
             m.file.wake();                         // in case the worker is blocked in the port
         } else if (last && pages == 0) {
