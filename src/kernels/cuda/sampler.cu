@@ -30,9 +30,6 @@
 // logits sorted in the selection order (`sampler_wide_keys_kernel`, a radix sort), then `sampler_wide_tail_kernel`,
 // the same arithmetic over the sorted list.
 #include "basalt/kernels/sampler.hpp"
-#if defined(RHYOLITE_SAMPLER_502)
-#include "basalt/kernels/sampler_502.hpp"
-#endif
 #include "basalt/core/diag.hpp"
 #include "philox.cuh"
 
@@ -535,11 +532,6 @@ __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams&
         if (ids[i] == d) { pd = prob(i); break; }
     const double qd = q_of(d, n);
     const float keep = philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep);
-#if defined(RHYOLITE_SAMPLER_502)
-    // Discount only the excess proposal mass so even a point proposal can yield to the residual.
-    if (pd > 0.0 && qd > 0.0 &&
-        (pd >= qd || (double) keep * (pd + kSampler502Correction * (qd - pd)) < pd)) return d;
-#else
 #if defined(RHYOLITE_SAMPLER_PROTECTED)
     const int token = protected_pick(ids, prob, q_of, n, p, t, pick, d, pd, qd, keep);
     if (p.verify_stats != nullptr) atomicAdd(&p.verify_stats[token >= 0 ? kStatProtected : kStatExact], 1ull);
@@ -548,7 +540,6 @@ __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams&
     if (p.verify_stats != nullptr) atomicAdd(&p.verify_stats[kStatExact], 1ull);
 #endif
     if (qd > 0.0 && (pd >= qd || (double) keep * qd < pd)) return d;
-#endif
     double mass = 0.0;
     for (int i = 0; i < n; ++i) mass += fmax(prob(i) - q_of(ids[i], i), 0.0);
     if (!(mass > 0.0)) return pick;
@@ -2355,17 +2346,12 @@ void* block_rows_scratch(void* stream) {
 
 // Whether the window is a block the block test takes (SamplerParams::block_accepted): one drawn draft per row before
 // the bonus row, no tree, no row offsets, the narrow path, a stream that is not being captured (the scratch is made
-// on first use).  The 502 law is not a distribution the test can be given: its windows stay token by token.
+// on first use).
 bool block_verify_ok(const SamplerParams& p, int n_tokens, int k, int split, void* stream) {
-#if defined(RHYOLITE_SAMPLER_502)
-    (void) p; (void) n_tokens; (void) k; (void) split; (void) stream;
-    return false;
-#else
     return p.block_accepted != nullptr && !p.greedy && p.temperature > 0.0f && p.draw_drafts && p.n_drawn >= 1 &&
            p.n_drawn <= kBlockVerifyMaxK && n_tokens == p.n_drawn + 1 && p.drafts != nullptr && p.q_ids != nullptr &&
            p.q_p != nullptr && p.q_n > 0 && (p.tree_children == nullptr || p.tree_max_children <= 1) &&
            p.row_offsets == nullptr && k <= kSelMax && split != 3 && !stream_capturing(stream);
-#endif
 }
 
 void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
@@ -2517,18 +2503,6 @@ void sample_tokens_probe(const float* logits, int n_tokens, int n_vocab, const i
                          const SamplerParams& p, int* out, const int* query, int n_query, float* qprob, void* stream) {
     sample_tokens_impl(kEngineSplit, logits, n_tokens, n_vocab, history, history_len, p, out, query, n_query, qprob,
                        stream);
-}
-
-bool sampler_protected_build() {
-#if defined(RHYOLITE_SAMPLER_PROTECTED)
-    return true;
-#else
-    return false;
-#endif
-}
-
-bool sampler_protected_applies(const SamplerParams& p) {
-    return sampler_protected_build() && protected_params_ok(p, protected_any_flag());
 }
 
 // The sampled path's kernels keep the Protected law's and the block test's double arrays in their stack frames: more

@@ -403,11 +403,6 @@ BASALT_SAMPLER_HD inline void block_verify_write(const int* drafts, int tau, int
     out[tau] = y;
 }
 
-// The draft-verification experiments' host side (sampler.cu): whether this binary carries the Protected law, and
-// whether the law would take the drawn rows of a request with these settings (the build, --exp protected_any_temp and
-// protected_params_ok; the rows' own gates aside).
-bool sampler_protected_build();
-bool sampler_protected_applies(const SamplerParams& p);
 // The current device's stack limit raised to the sampler kernels' largest frame, once a device; call it where nothing on
 // the card waits for the calling thread (a verifier's setup): a launch that outgrows the limit inside a window stalls.
 bool sampler_reserve_stack();

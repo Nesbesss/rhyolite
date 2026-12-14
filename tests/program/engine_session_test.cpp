@@ -104,6 +104,10 @@ int main(int argc, char** argv) {
         fs::permissions(top / "bin" / "basalt.exe", fs::perms::owner_all);
         const std::string got = basalt::program::default_engine(bench, built);
         check(got == (top / "bin" / "basalt.exe").string(), "the engine beside the program, with its suffix", got);
+        std::ofstream((top / "bin" / "rhyolite.exe").string()) << "x";
+        fs::permissions(top / "bin" / "rhyolite.exe", fs::perms::owner_all);
+        const std::string primary = basalt::program::default_engine(bench, built);
+        check(primary == (top / "bin" / "rhyolite.exe").string(), "rhyolite beside the program before basalt", primary);
         check(basalt::program::default_engine("", built) == built, "a program that cannot name itself: the build's");
         check(basalt::program::default_fixtures(top.string(), "/build/data/bench") == "/build/data/bench",
               "no data/bench in the install: the build's fixtures");

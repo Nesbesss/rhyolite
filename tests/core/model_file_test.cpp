@@ -125,6 +125,18 @@ int main() {
                   e2.find("tools/migrations/basalt_v1_to_v2.py") != std::string::npos,
               "a version 1 file is refused with the migration's name: " + e2);
     }
+    {   // the pack's two names: .rhyolite and the older .basalt read the same, by the header and not the name
+        const fs::path renamed = d.path / "m.rhyolite";
+        fs::copy_file(path, renamed);
+        ModelFile r;
+        std::vector<uint8_t> raw2;
+        check(r.open(renamed.string(), err) && r.read("gguf", raw2, err) && raw2 == raw, "a .rhyolite pack opens as its .basalt twin");
+        check(is_pack_path(renamed.string()) && is_pack_path(path) && is_pack_path("dir.x/Qwen4-35B.rhyolite"),
+              "is_pack_path takes .rhyolite and .basalt");
+        check(!is_pack_path("mmproj.gguf") && !is_pack_path(".rhyolite") && !is_pack_path(".basalt") &&
+                  !is_pack_path("m.rhyolite.f32") && !is_pack_path("m.basalt.f32"),
+              "is_pack_path refuses a GGUF, a bare suffix and a longer name");
+    }
 
     std::printf("2. meta and the GGUF view\n");
     check(m.load_meta(err), "load_meta: " + err);

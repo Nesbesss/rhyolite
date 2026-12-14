@@ -108,7 +108,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
-        std::printf("v%s\n", BASALT_VERSION);
+        std::printf("rhyolite v%s\n", BASALT_VERSION);
         return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "--list-flags") == 0) {   // the server's flag check: before anything touches CUDA
@@ -174,7 +174,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
 
 std::optional<int> prepare_model_process(const CommonOptions& o) {
     if (o.model.empty()) {
-        basalt::log::error("basalt generate", "--model FILE.basalt is required");
+        basalt::log::error("basalt generate", "--model FILE.rhyolite (or FILE.basalt) is required");
         usage();
         return 2;
     }

@@ -1,7 +1,7 @@
 # Diagnostics and measurement flags
 
 Flags for measuring, debugging and testing the engine. All are off by default and are not settings.
-Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` engine, **bench** = `basalt-bench`.
+Binary: **CLI** = `bin/rhyolite` (compatibility name `bin/basalt`) one-shot (`--tokens IDS`), **serve** = `--serve` engine, **bench** = `basalt-bench`.
 
 ## One-shot generation
 
@@ -113,7 +113,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.
 - `dense_nvfp4=1|2|3` (Qwen4-Exp packs with int8 dense projections, one GPU): convert a tier of those projections at load to 4-bit row-scaled blocks (16 values per FP8 scale, the pack's row scales kept), and give the VRAM saved to the expert cache. Tier 1: `attn_gate`, `attn_q`, `attn_qkv` and the shared expert's gate and up; 2: also `ssm_out`, `attn_output` and the shared expert's down; 3: also `attn_k`, `attn_v`. Lossy, and named in the start's lossy warning. With it: `dense_nvfp4_skip_edges=N` (2) keeps the first and last N layers in int8, `dense_nvfp4_cb=0|1` (1) picks the E2M1 or IQ4_NL codebook, and `dense_nvfp4_search=R` (3, up to 16) sets how many scale codes each side of the absmax one the load tries per group.
 - `f4_dtc_opt=1` (the 4-bit row forms of `dense_nvfp4`): run their whole-tile `dense_tc` projections on the tuned tile kernel (early dependents, the tail split, two blocks an SM, x fragments in registers); a bit mask of 2, 4, 8 and 16 picks those parts alone. The same bits as without it. Read at every call.
-- `block_verify=1` (sampled drafts, solo windows): verify a linear block of drawn drafts jointly (block verification, Sun et al. 2024) instead of token by token; exact, and it keeps at least as many drafts in expectation. Not under the 502 sampler, whose windows stay token by token.
+- `block_verify=1` (sampled drafts, solo windows): verify a linear block of drawn drafts jointly (block verification, Sun et al. 2024) instead of token by token; exact, and it keeps at least as many drafts in expectation. Works with the saved and Protected samplers.
 - `protected_any_temp=0|1` (1; `RHYOLITE_SAMPLER=protected` builds): the Protected law on drawn rows at any temperature > 0, `top_p` in (0, 1] and `top_k` <= 20; 0 restores the old gate (temperature 1, `top_k` 20, `top_p` 0.95). Lossy, and named in the start's lossy warning.
 - `protected_stats=1` (also on under `--profile`): count drawn-draft verification outcomes on the device (single, Protected, exact, and block-verified windows, drafts and kept rows) and print the process's totals every 256 calls, without waiting on the GPU.
 

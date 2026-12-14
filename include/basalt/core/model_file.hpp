@@ -23,9 +23,20 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace basalt::core {
+
+/// The file names a model pack goes by: `.rhyolite`, and `.basalt`, the older name of the same format.  A loader reads
+/// a pack by its header, never by its name; this is for the programs that pick between a pack and another input
+/// (a GGUF) by the name alone.
+inline constexpr std::string_view kPackSuffixes[] = {".rhyolite", ".basalt"};
+inline bool is_pack_path(std::string_view path) {
+    for (const std::string_view s : kPackSuffixes)
+        if (path.size() > s.size() && path.substr(path.size() - s.size()) == s) return true;
+    return false;
+}
 
 /// A byte range of a file.  `bytes == 0` means to the end of the file.
 struct FileRange {

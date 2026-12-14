@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Packs a built tree into a release archive (.tar.gz for linux-*, .zip for windows-*).
 
-Tags containing -rhyolite. include the three separate sampler binaries and the Rhyolite assets.
+Tags containing -rhyolite. ship the engine as bin/rhyolite and bin/rhyolite-protected (one binary a sampler) in place of
+bin/basalt, and the Rhyolite assets.
 
 Run from a tree that has been built (the executables are in bin/). The archive holds one top-level directory with the
 executables, the server and the Python files it imports, the expert profiles, draft vocabularies and bench fixtures,
@@ -26,7 +27,8 @@ FILES = ("requirements.txt", "LICENSE", "THIRD_PARTY_LICENSES", "README.md")
 TREES = ("serve", "data/profiles", "data/draft-vocab", "data/bench", "docs")
 SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
 SKIP_SUFFIXES = (".pyc",)
-RHYOLITE_BINARIES = ("basalt-protected", "basalt-502")
+# bin/basalt is the build tree's compatibility link to bin/rhyolite: a Rhyolite release ships the engine by its own names
+RHYOLITE_BINARIES = ("rhyolite", "rhyolite-protected")
 RHYOLITE_FILES = ("BENCHMARKS.md", "TUNING.md", "profiles/qwen4-35b-a3b-rtx5060ti.prof",
                   "assets/rhyolite-banner.png", "assets/rhyolite-claude-code.png", "assets/rhyolite-peak.png")
 
@@ -35,10 +37,15 @@ RHYOLITE_LINUX = ("kit/rhyolite-serve.sh", "kit/install-tuning.sh", "kit/99-rhyo
                   "kit/rtx-blackwell-tune.env.example", "kit/rtx-blackwell-tune.py", "kit/rtx-blackwell-tune.service")
 
 
+def executables(rhyolite: bool) -> tuple[str, ...]:
+    """The programs under bin/ a release ships: a Rhyolite release names the engine rhyolite, one binary a sampler."""
+    return RHYOLITE_BINARIES + EXECUTABLES[1:] if rhyolite else EXECUTABLES
+
+
 def members(root: Path, windows: bool, *, rhyolite: bool = False) -> list[tuple[Path, str, bool]]:
     """(source, archive path inside the top directory, executable) for every file, in a fixed order."""
     out: list[tuple[Path, str, bool]] = []
-    for name in EXECUTABLES + (RHYOLITE_BINARIES if rhyolite else ()):
+    for name in executables(rhyolite):
         rel = f"bin/{name}{'.exe' if windows else ''}"
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing; build first")

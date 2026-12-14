@@ -334,12 +334,13 @@ class TestRhyolitePackage(unittest.TestCase):
             with self.subTest(windows=windows), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
                 ext = ".exe" if windows else ""
-                required = release.EXECUTABLES + release.RHYOLITE_BINARIES
+                required = release.executables(True)
                 paths = [f"bin/{name}{ext}" for name in required]
+                self.assertEqual(required[:2], ("rhyolite", "rhyolite-protected"))
                 for tree in release.TREES:
                     (root / tree).mkdir(parents=True)
-                for name in [*paths, *release.FILES, *release.TOOLS, *release.RHYOLITE_FILES,
-                             "profiles/learned-502.prof", *release.RHYOLITE_LINUX, "serve/web/contours.svg",
+                for name in [*paths, f"bin/basalt{ext}", *release.FILES, *release.TOOLS, *release.RHYOLITE_FILES,
+                             "profiles/learned-protected.prof", *release.RHYOLITE_LINUX, "serve/web/contours.svg",
                              "serve/engine/repetition.py"]:
                     path = root / name
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -349,13 +350,16 @@ class TestRhyolitePackage(unittest.TestCase):
                     self.assertTrue(packed[name])
                 self.assertIn("serve/engine/repetition.py", packed)
                 self.assertIn("serve/web/contours.svg", packed)
-                self.assertNotIn("profiles/learned-502.prof", packed)
+                self.assertNotIn("profiles/learned-protected.prof", packed)
+                self.assertNotIn(f"bin/basalt{ext}", packed)     # the compatibility link stays in the build tree
                 self.assertEqual(packed.get("kit/rhyolite-serve.sh", False), not windows)
                 self.assertTrue(set(release.RHYOLITE_FILES).issubset(packed))
-                (root / paths[-1]).unlink()
+                (root / paths[1]).unlink()
                 with self.assertRaisesRegex(SystemExit, "is missing"):
                     release.members(root, windows, rhyolite=True)
-                self.assertFalse(any("basalt-502" in rel for _, rel, _ in release.members(root, windows)))
+                plain = [rel for _, rel, _ in release.members(root, windows)]
+                self.assertIn(f"bin/basalt{ext}", plain)
+                self.assertFalse(any("rhyolite" in rel or "502" in rel for rel in plain))
 
 
 class TestPdlOrder(unittest.TestCase):

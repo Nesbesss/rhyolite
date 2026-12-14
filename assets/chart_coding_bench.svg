@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 540" width="1160" height="540" role="img" aria-labelledby="t d">
+  <title id="t">542-problem HumanEval+ and MBPP+ coding benchmark</title>
+  <desc id="d">Two bar charts sharing rows. Coding decode speed: Day-1 baseline 488.0 tok/s, NVFP4-FP8Code with Daily flags 447.9, Daily Driver greedy 503.1, Daily Driver at temperature 0.7 497.1, Max Turbo 536.7. pass@1: 442 of 542 (81.6%), 434 (80.1%), 436 (80.4%), 435 (80.3%), 428 (79.0%). Zero of 542 replies looped in every configuration.</desc>
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .title { font-size: 22px; font-weight: 700; fill: #e6edf3; }
+    .sub { font-size: 13.5px; fill: #8b949e; }
+    .panel { font-size: 14px; font-weight: 600; fill: #c9d1d9; }
+    .name { font-size: 15px; font-weight: 600; fill: #e6edf3; }
+    .detail { font-size: 12px; fill: #8b949e; }
+    .val { font-size: 15px; font-weight: 700; fill: #e6edf3; }
+    .val2 { font-size: 12.5px; font-weight: 400; fill: #8b949e; }
+    .tick { font-size: 12px; fill: #8b949e; }
+    .ok { font-size: 12.5px; font-weight: 600; fill: #3fb950; }
+    .foot { font-size: 11.5px; fill: #8b949e; }
+    .legend { font-size: 12.5px; fill: #c9d1d9; }
+    .grid { stroke: #21262d; stroke-width: 1; }
+    .axis { stroke: #484f58; stroke-width: 1; }
+  </style>
+  <defs>
+    <clipPath id="p1"><rect x="320" y="0" width="420" height="540"/></clipPath>
+    <clipPath id="p2"><rect x="770" y="0" width="300" height="540"/></clipPath>
+  </defs>
+
+  <rect x="0" y="0" width="1160" height="540" rx="12" fill="#0d1117"/>
+  <rect x="0.5" y="0.5" width="1159" height="539" rx="12" fill="none" stroke="#30363d"/>
+
+  <!-- header -->
+  <text class="sans title" x="32" y="46">542 coding problems: faster decode, same pass rate, zero loops</text>
+  <text class="sans sub" x="32" y="70">HumanEval+ (164) and MBPP+ (378) · thinking off · up to 1,024 new tokens · graded in a sandbox · RTX 5060 Ti 16 GB</text>
+
+  <!-- legend -->
+  <g class="sans">
+    <rect x="32" y="88" width="12" height="12" rx="2" fill="#6e7681"/>
+    <text class="legend" x="50" y="99">Day-1 stock engine</text>
+    <rect x="188" y="88" width="12" height="12" rx="2" fill="#b4602b"/>
+    <text class="legend" x="206" y="99">Rhyolite</text>
+    <rect x="280" y="88" width="12" height="12" rx="2" fill="#ff8c42"/>
+    <text class="legend" x="298" y="99">★ recommended default</text>
+  </g>
+
+  <!-- panel titles -->
+  <text class="sans panel" x="320" y="128">Coding decode speed (tok/s)</text>
+  <text class="sans panel" x="770" y="128">pass@1</text>
+  <text class="sans tick" x="1135" y="128" text-anchor="end">loops</text>
+
+  <!-- panel 1 grid: 0..600 tok/s, 0.65 px per tok/s from x=320 -->
+  <g>
+    <line class="grid" x1="385" y1="140" x2="385" y2="412"/>
+    <line class="grid" x1="450" y1="140" x2="450" y2="412"/>
+    <line class="grid" x1="515" y1="140" x2="515" y2="412"/>
+    <line class="grid" x1="580" y1="140" x2="580" y2="412"/>
+    <line class="grid" x1="645" y1="140" x2="645" y2="412"/>
+    <line class="axis" x1="320" y1="140" x2="320" y2="412"/>
+  </g>
+  <g class="sans tick" text-anchor="middle">
+    <text x="320" y="432">0</text>
+    <text x="450" y="432">200</text>
+    <text x="580" y="432">400</text>
+  </g>
+
+  <!-- panel 2 grid: 0..100 %, 2.2 px per point from x=770 -->
+  <g>
+    <line class="grid" x1="825" y1="140" x2="825" y2="412"/>
+    <line class="grid" x1="880" y1="140" x2="880" y2="412"/>
+    <line class="grid" x1="935" y1="140" x2="935" y2="412"/>
+    <line class="axis" x1="770" y1="140" x2="770" y2="412"/>
+  </g>
+  <g class="sans tick" text-anchor="middle">
+    <text x="770" y="432">0%</text>
+    <text x="880" y="432">50%</text>
+  </g>
+
+  <!-- row labels -->
+  <g class="sans" text-anchor="end">
+    <text class="name" x="302" y="166">Day-1 baseline</text>
+    <text class="detail" x="302" y="183">stock NVFP4 · greedy</text>
+
+    <text class="name" x="302" y="222">NVFP4-FP8Code + Daily</text>
+    <text class="detail" x="302" y="239">Q6_K precision pack · greedy</text>
+
+    <text class="name" x="302" y="278">Daily Driver ★</text>
+    <text class="detail" x="302" y="295">greedy</text>
+
+    <text class="name" x="302" y="334">Daily Driver ★</text>
+    <text class="detail" x="302" y="351">t = 0.7</text>
+
+    <text class="name" x="302" y="390">Max Turbo</text>
+    <text class="detail" x="302" y="407">F4Row Tier 3 · greedy</text>
+  </g>
+
+  <!-- panel 1 bars -->
+  <g clip-path="url(#p1)">
+    <rect x="316" y="160" width="321.2" height="24" rx="4" fill="#6e7681"/>
+    <rect x="316" y="216" width="295.1" height="24" rx="4" fill="#b4602b"/>
+    <rect x="316" y="272" width="331.0" height="24" rx="4" fill="#ff8c42"/>
+    <rect x="316" y="328" width="327.1" height="24" rx="4" fill="#ff8c42"/>
+    <rect x="316" y="384" width="352.9" height="24" rx="4" fill="#b4602b"/>
+  </g>
+  <g class="sans">
+    <text class="val" x="645.2" y="177">488.0</text>
+    <text class="val" x="619.1" y="233">447.9</text>
+    <text class="val" x="655.0" y="289">503.1</text>
+    <text class="val" x="651.1" y="345">497.1</text>
+    <text class="val" x="676.9" y="401">536.7</text>
+  </g>
+
+  <!-- panel 2 bars -->
+  <g clip-path="url(#p2)">
+    <rect x="766" y="160" width="183.4" height="24" rx="4" fill="#6e7681"/>
+    <rect x="766" y="216" width="180.2" height="24" rx="4" fill="#b4602b"/>
+    <rect x="766" y="272" width="181.0" height="24" rx="4" fill="#ff8c42"/>
+    <rect x="766" y="328" width="180.6" height="24" rx="4" fill="#ff8c42"/>
+    <rect x="766" y="384" width="177.7" height="24" rx="4" fill="#b4602b"/>
+  </g>
+  <g class="sans">
+    <text class="val" x="957.4" y="177">81.6%<tspan class="val2" dx="6">442</tspan></text>
+    <text class="val" x="954.2" y="233">80.1%<tspan class="val2" dx="6">434</tspan></text>
+    <text class="val" x="955.0" y="289">80.4%<tspan class="val2" dx="6">436</tspan></text>
+    <text class="val" x="954.6" y="345">80.3%<tspan class="val2" dx="6">435</tspan></text>
+    <text class="val" x="951.7" y="401">79.0%<tspan class="val2" dx="6">428</tspan></text>
+  </g>
+
+  <!-- zero-loop badges -->
+  <g class="sans ok" text-anchor="end">
+    <text x="1135" y="177">✓ 0/542</text>
+    <text x="1135" y="233">✓ 0/542</text>
+    <text x="1135" y="289">✓ 0/542</text>
+    <text x="1135" y="345">✓ 0/542</text>
+    <text x="1135" y="401">✓ 0/542</text>
+  </g>
+
+  <!-- footnote -->
+  <g class="sans foot">
+    <text x="32" y="470">pass@1 vs Day-1 (exact McNemar test): Daily greedy p = 0.34 and FP8Code p = 0.18, both statistical ties. Turbo is lower (p = 0.024), so it is not the default.</text>
+    <text x="32" y="487">Pure Lossless (not shown) decodes bit-exactly like greedy linear decoding and scores the same 442/542 as Day-1.</text>
+    <text x="32" y="504">Speed counts decode only, from the same harness that graded the answers.</text>
+  </g>
+</svg>

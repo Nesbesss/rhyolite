@@ -41,8 +41,8 @@ inline system updates in their original position and role. An environment update
 task's reasoning available until the next user message. Earlier user messages,
 visible replies, tool calls and results stay in the prompt. `--reasoning-history all` includes older reasoning as well.
 Neither mode edits the client's transcript. An explicit boolean `chat_template_kwargs.preserve_reasoning` on a
-Chat Completions or Messages request takes precedence over the server setting. The 502 kit launcher selects
-`current`. Direct server launches follow the template default unless configured.
+Chat Completions or Messages request takes precedence over the server setting. Server launches follow the
+template default unless configured.
 
 ## Prompt progress
 

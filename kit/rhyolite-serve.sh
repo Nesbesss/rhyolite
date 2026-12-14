@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch the saved sampler by default. Each experimental build has its own binary and learned profile.
+# Launch the saved sampler by default. The protected build has its own binary and learned profile.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -35,11 +35,11 @@ POOL_WORKERS="${RHYOLITE_POOL_WORKERS:-$(detect_phys_cores)}"
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") --model PATH.basalt [options] [-- extra basalt args]
+Usage: $(basename "$0") --model PATH.rhyolite [options] [-- extra rhyolite args]
 
 Options:
-  --model PATH            Path to compact Qwen4-35B-A3B NVFP4 .basalt pack (required)
-  --sampler NAME          saved (default), 502 or protected. The latter two change sampling.
+  --model PATH            Path to compact Qwen4-35B-A3B NVFP4 pack, .rhyolite or .basalt (required)
+  --sampler NAME          saved (default) or protected. protected changes sampling.
   --profile PATH          Expert tier profile path (default: separate learned profile per sampler)
   --host ADDR             Bind address (default: $HOST)
   --port PORT             HTTP port (default: $PORT)
@@ -82,10 +82,14 @@ done
 
 case "$SAMPLER" in
   saved) SUFFIX="" ;;
-  502|protected) SUFFIX="-$SAMPLER" ;;
+  protected) SUFFIX="-$SAMPLER" ;;
   *) echo "Unknown sampler $SAMPLER" >&2; usage >&2; exit 2 ;;
 esac
-BIN="${BIN:-$ROOT/bin/basalt$SUFFIX}"
+# bin/rhyolite[-protected]; a build from before the rename has only its compatibility name, bin/basalt[-protected]
+if [ -z "$BIN" ]; then
+  BIN="$ROOT/bin/rhyolite$SUFFIX"
+  [ -x "$BIN" ] || [ ! -x "$ROOT/bin/basalt$SUFFIX" ] || BIN="$ROOT/bin/basalt$SUFFIX"
+fi
 PROFILE="${PROFILE:-$ROOT/profiles/learned$SUFFIX.prof}"
 [ -n "$MODEL" ] || { echo "Error: --model is required." >&2; usage >&2; exit 2; }
 [ -f "$MODEL" ] || { echo "Error: model file not found: $MODEL" >&2; exit 1; }
@@ -108,7 +112,6 @@ if [ "$PLE_IN_RAM" = "1" ]; then
 fi
 
 SERVE_FLAGS=(--host "$HOST" --port "$PORT")
-[ "$SAMPLER" = 502 ] && SERVE_FLAGS+=(--reasoning-history current)
 [ -n "$API_KEY_FILE" ] && SERVE_FLAGS+=(--api-key-file "$API_KEY_FILE")
 [ -n "$ALIAS" ] && set -- "$@" --alias "$ALIAS"
 

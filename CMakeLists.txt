@@ -112,11 +112,11 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/engine_flags.cmake)
 
 # Compile one draw law per binary. Keep experiments isolated from multi-model builds.
-set(RHYOLITE_SAMPLER "saved" CACHE STRING "Draft sampling policy: saved, 502 or protected")
-set_property(CACHE RHYOLITE_SAMPLER PROPERTY STRINGS saved 502 protected)
+set(RHYOLITE_SAMPLER "saved" CACHE STRING "Draft sampling policy: saved or protected")
+set_property(CACHE RHYOLITE_SAMPLER PROPERTY STRINGS saved protected)
 if(NOT RHYOLITE_SAMPLER STREQUAL "saved")
-  if(NOT RHYOLITE_SAMPLER MATCHES "^(502|protected)$")
-    message(FATAL_ERROR "RHYOLITE_SAMPLER must be saved, 502 or protected")
+  if(NOT RHYOLITE_SAMPLER STREQUAL "protected")
+    message(FATAL_ERROR "RHYOLITE_SAMPLER must be saved or protected (got '${RHYOLITE_SAMPLER}')")
   endif()
   if(NOT BASALT_MODELS STREQUAL "qwen4exp")
     message(FATAL_ERROR "Experimental samplers require -DBASALT_MODELS=qwen4exp")
@@ -1136,15 +1136,30 @@ add_executable(basalt src/program/generate.cpp
                        src/program/cli/startup.cpp
                        src/program/cli/gpu.cpp)
 basalt_ship_to_bin(basalt)
+# The CMake target stays `basalt` (tests, dependencies and $<TARGET_FILE:basalt> name it); the file it writes is
+# bin/rhyolite, or bin/rhyolite-protected for the Protected law. bin/basalt[-protected] is kept beside it as a
+# compatibility name for scripts and tools that start the engine by its old name: a symlink, a copy on Windows.
+set(_rhyolite_suffix "")
 if(NOT RHYOLITE_SAMPLER STREQUAL "saved")
-  set_target_properties(basalt PROPERTIES OUTPUT_NAME "basalt-${RHYOLITE_SAMPLER}")
+  set(_rhyolite_suffix "-${RHYOLITE_SAMPLER}")
+endif()
+set_target_properties(basalt PROPERTIES OUTPUT_NAME "rhyolite${_rhyolite_suffix}")
+if(WIN32)
+  add_custom_command(TARGET basalt POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:basalt>"
+            "$<TARGET_FILE_DIR:basalt>/basalt${_rhyolite_suffix}${CMAKE_EXECUTABLE_SUFFIX}"
+    VERBATIM)
+else()
+  add_custom_command(TARGET basalt POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE_NAME:basalt>" "$<TARGET_FILE_DIR:basalt>/basalt${_rhyolite_suffix}"
+    VERBATIM)
 endif()
 # the executable links cuBLAS, whose runtime DLL the hosted Windows runner lacks (only the development files are installed),
 # so it cannot start there; the Linux run covers the flag for every platform
 if(BUILD_TESTING AND NOT WIN32)
   string(REPLACE "." "\\." _version_regex "${PROJECT_VERSION}")
   basalt_cpu_test(NAME version_flag_test COMMAND basalt --version)
-  set_tests_properties(version_flag_test PROPERTIES PASS_REGULAR_EXPRESSION "^v${_version_regex}\r?\n$")
+  set_tests_properties(version_flag_test PROPERTIES PASS_REGULAR_EXPRESSION "^rhyolite v${_version_regex}\r?\n$")
   # the server asks the binary for its flags; the list is one flag a line, with its own name among them
   basalt_cpu_test(NAME list_flags_test COMMAND basalt --list-flags)
   set_tests_properties(list_flags_test PROPERTIES PASS_REGULAR_EXPRESSION "(^|\n)--list-flags\r?\n")

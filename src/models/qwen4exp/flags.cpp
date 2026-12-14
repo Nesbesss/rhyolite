@@ -157,14 +157,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
 }
 
 std::optional<int> finish_flags(Options& o) {
-#if defined(RHYOLITE_SAMPLER_502)
-    auto& exp = basalt::core::diagnostics().exp;
-    exp.try_emplace("dflash_temp_scale", 0.45);
-    exp.try_emplace("cum_scale", 0.30);
-    o.lossy.push_back({"sampler-502", "502 sampling changes draft acceptance and can amplify repetition"});
-    if (basalt::core::exp_flag("block_verify", 0) != 0)   // (sampler.cu: block_verify_ok)
-        basalt::log::warn("basalt", "--exp block_verify: the 502 law is not block-verified; its windows stay token by token");
-#elif defined(RHYOLITE_SAMPLER_PROTECTED)
+#if defined(RHYOLITE_SAMPLER_PROTECTED)
     auto& exp = basalt::core::diagnostics().exp;
     exp.try_emplace("dflash_temp_scale", 0.45);
     exp.try_emplace("cum_scale", 0.35);

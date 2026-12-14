@@ -11,8 +11,9 @@
 
 namespace basalt::program::cli {
 
-/// `basalt serve --config FILE` or `basalt serve MODEL.basalt [--python PY] [server args...]`: runs the Python server
-/// over this binary.  The server gets `--engine-bin` and what was typed; a MODEL.basalt argument stands for `--model MODEL.basalt`.
+/// `rhyolite serve --config FILE` or `rhyolite serve MODEL.rhyolite [--python PY] [server args...]` (bin/basalt is the
+/// same binary under its compatibility name; a pack named .basalt reads the same): runs the Python server over this
+/// binary.  The server gets `--engine-bin` and what was typed; a MODEL argument stands for `--model MODEL`.
 /// Only returns on failure.
 int serve_subcommand(int argc, char** argv) {
     std::string python;
@@ -41,7 +42,7 @@ int serve_subcommand(int argc, char** argv) {
         else extra.push_back(a);
     }
     if (extra.empty()) {
-        basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL.basalt [--python PY] [server args...]");
+        basalt::log::error("basalt", "usage: rhyolite serve --config FILE | MODEL.rhyolite [--python PY] [server args...]");
         return 2;
     }
     const std::string exe = basalt::platform::module_path();

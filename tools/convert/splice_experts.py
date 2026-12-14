@@ -1,8 +1,8 @@
 """Routed-expert layers of a qwen4exp pack rounded again as Q6_K or Q8_0 from a BF16, F16 or block-FP8 checkpoint, for
 tools/convert/convert.py:
 
-    python3 tools/convert/convert.py --splice PACK.basalt --experts-hi 0,1,38,39 [--experts-hi-type q6_k|q8_0] \\
-        --checkpoint HF_DIR --out NEW.basalt [--workers N] [--force]
+    python3 tools/convert/convert.py --splice PACK.rhyolite --experts-hi 0,1,38,39 [--experts-hi-type q6_k|q8_0] \\
+        --checkpoint HF_DIR --out NEW.rhyolite [--workers N] [--force]
 
 The layers named by --experts-hi take the checkpoint's values rounded once to the ggml type (blob: gate rows | up rows |
 down rows, no scale tail; src/kernels/cpu/native_expert.cpp native_fmt); every other layer's blobs are copied from PACK

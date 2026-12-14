@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-usage() { echo "Usage: $(basename "$0") [--sampler saved|502|protected]"; }
+usage() { echo "Usage: $(basename "$0") [--sampler saved|protected]"; }
 SAMPLER=saved
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
@@ -12,7 +12,7 @@ case "${1:-}" in
 esac
 case "$SAMPLER" in
   saved) SUFFIX="" ;;
-  502|protected) SUFFIX="-$SAMPLER" ;;
+  protected) SUFFIX="-$SAMPLER" ;;
   *) usage >&2; exit 2 ;;
 esac
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
@@ -29,10 +29,10 @@ cmake -S "$ROOT" -B "$BUILD_DIR" -G Ninja \
   -DRHYOLITE_SAMPLER="$SAMPLER" \
   -DCMAKE_CXX_FLAGS="$CXX_TUNE"
 
-echo "Building target 'basalt' with -j $JOBS..."
+echo "Building bin/rhyolite$SUFFIX (CMake target 'basalt') with -j $JOBS..."
 cmake --build "$BUILD_DIR" --target basalt -j "$JOBS"
 
-BIN="$ROOT/bin/basalt$SUFFIX"
+# CMake writes bin/rhyolite[-protected] and links bin/basalt[-protected] to it, the compatibility name
+BIN="$ROOT/bin/rhyolite$SUFFIX"
 [ -x "$BIN" ] || { echo "Missing build output $BIN" >&2; exit 1; }
-ln -sf "basalt$SUFFIX" "$ROOT/bin/rhyolite$SUFFIX"
-echo "Built $ROOT/bin/rhyolite$SUFFIX -> $BIN"
+echo "Built $BIN"

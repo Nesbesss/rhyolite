@@ -21,7 +21,7 @@ in `basalt` itself, in `basalt-bench` and in `basalt-probe`. The server also sup
   more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a
   card (`gpu 0`) is a choice and prints nothing.
 - **Refused values:** `gpu: auto`, a `gpu` list without a `gpu-mode`, and per-card tuning flags are errors, with the
-  valid forms in the message ([upgrading](../changelog/0.5.7.md#upgrading)).
+  valid forms in the message ([upgrading](https://github.com/jesdga95/basalt/blob/main/docs/changelog/0.5.7.md#upgrading)).
 
 ```
 gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1) peer, share 0.20 (bandwidth)

@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 600" width="1100" height="600" role="img" aria-labelledby="t d">
+  <title id="t">Rhyolite MIXED decode throughput on an RTX 5060 Ti 16 GB</title>
+  <desc id="d">Horizontal bar chart of MIXED decode tok/s for Qwen4-35B-A3B. Day-1 stock baseline 294.0; NVFP4-FP8Code pack with Daily flags 304.1; Pure Lossless bit-exact tree 328.0; Daily Driver at temperature 0.7 350.4; Daily Driver 358.3; Max Turbo 371.2 with a 384.7 peak. Zero loops in every configuration.</desc>
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    .title { font-size: 22px; font-weight: 700; fill: #e6edf3; }
+    .sub { font-size: 13.5px; fill: #8b949e; }
+    .name { font-size: 15px; font-weight: 600; fill: #e6edf3; }
+    .detail { font-size: 12px; fill: #8b949e; }
+    .val { font-size: 15px; font-weight: 700; fill: #e6edf3; }
+    .val2 { font-size: 12.5px; font-weight: 400; fill: #8b949e; }
+    .tick { font-size: 12px; fill: #8b949e; }
+    .ok { font-size: 12.5px; font-weight: 600; fill: #3fb950; }
+    .foot { font-size: 11.5px; fill: #8b949e; }
+    .legend { font-size: 12.5px; fill: #c9d1d9; }
+    .grid { stroke: #21262d; stroke-width: 1; }
+    .axis { stroke: #484f58; stroke-width: 1; }
+  </style>
+  <defs>
+    <clipPath id="plot"><rect x="340" y="0" width="760" height="600"/></clipPath>
+  </defs>
+
+  <rect x="0" y="0" width="1100" height="600" rx="12" fill="#0d1117"/>
+  <rect x="0.5" y="0.5" width="1099" height="599" rx="12" fill="none" stroke="#30363d"/>
+
+  <!-- header -->
+  <text class="sans title" x="32" y="46">Qwen4-35B-A3B decode speed on one RTX 5060 Ti 16 GB</text>
+  <text class="sans sub" x="32" y="70">MIXED tok/s: chat, code, math and reasoning prompts, 512 tokens each. Higher is better.</text>
+
+  <!-- legend -->
+  <g class="sans">
+    <rect x="626" y="88" width="12" height="12" rx="2" fill="#6e7681"/>
+    <text class="legend" x="644" y="99">Day-1 stock engine</text>
+    <rect x="782" y="88" width="12" height="12" rx="2" fill="#b4602b"/>
+    <text class="legend" x="800" y="99">Rhyolite</text>
+    <rect x="874" y="88" width="12" height="12" rx="2" fill="#ff8c42"/>
+    <text class="legend" x="892" y="99">★ recommended default</text>
+  </g>
+
+  <!-- grid: 0..400 tok/s, 1.2 px per tok/s from x=340 -->
+  <g>
+    <line class="grid" x1="460" y1="118" x2="460" y2="466"/>
+    <line class="grid" x1="580" y1="118" x2="580" y2="466"/>
+    <line class="grid" x1="700" y1="118" x2="700" y2="466"/>
+    <line class="grid" x1="820" y1="118" x2="820" y2="466"/>
+    <line class="axis" x1="340" y1="118" x2="340" y2="466"/>
+  </g>
+  <g class="sans tick" text-anchor="middle">
+    <text x="340" y="486">0</text>
+    <text x="460" y="486">100</text>
+    <text x="580" y="486">200</text>
+    <text x="700" y="486">300</text>
+    <text x="820" y="486">400</text>
+  </g>
+  <text class="sans tick" x="580" y="508" text-anchor="middle">MIXED decode tok/s</text>
+
+  <!-- loops column header -->
+  <text class="sans tick" x="1068" y="124" text-anchor="end">loops</text>
+
+  <!-- row labels (right-aligned at x=322) -->
+  <g class="sans" text-anchor="end">
+    <text class="name" x="322" y="140">Day-1 baseline</text>
+    <text class="detail" x="322" y="157">stock NVFP4 · sampled (290.5 greedy)</text>
+
+    <text class="name" x="322" y="200">NVFP4-FP8Code + Daily</text>
+    <text class="detail" x="322" y="217">optional Q6_K precision pack</text>
+
+    <text class="name" x="322" y="260">Pure Lossless</text>
+    <text class="detail" x="322" y="277">bit-exact tree · greedy · ΔKLD 0.000</text>
+
+    <text class="name" x="322" y="320">Daily Driver · t = 0.7</text>
+    <text class="detail" x="322" y="337">coding temperature</text>
+
+    <text class="name" x="322" y="380">Daily Driver ★</text>
+    <text class="detail" x="322" y="397">t = 1.0 · peak 366.6</text>
+
+    <text class="name" x="322" y="440">Max Turbo</text>
+    <text class="detail" x="322" y="457">F4Row Tier 3 · t = 1.0</text>
+  </g>
+
+  <!-- bars: rounded data end, flat at the baseline (clipped) -->
+  <g clip-path="url(#plot)">
+    <rect x="336" y="134" width="356.8" height="24" rx="4" fill="#6e7681"/>
+    <rect x="336" y="194" width="368.9" height="24" rx="4" fill="#b4602b"/>
+    <rect x="336" y="254" width="397.6" height="24" rx="4" fill="#b4602b"/>
+    <rect x="336" y="314" width="424.5" height="24" rx="4" fill="#b4602b"/>
+    <rect x="336" y="374" width="434.0" height="24" rx="4" fill="#ff8c42"/>
+    <rect x="336" y="434" width="449.4" height="24" rx="4" fill="#b4602b"/>
+    <!-- Turbo peak range 371.2 -> 384.7 -->
+    <rect x="786.4" y="435" width="15.2" height="22" rx="3" fill="#b4602b" fill-opacity="0.28" stroke="#b4602b" stroke-dasharray="3 2"/>
+    <line x1="801.6" y1="428" x2="801.6" y2="464" stroke="#e6edf3" stroke-width="2"/>
+  </g>
+
+  <!-- value labels -->
+  <g class="sans">
+    <text class="val" x="702.8" y="151">294.0</text>
+    <text class="val" x="714.9" y="211">304.1</text>
+    <text class="val" x="743.6" y="271">328.0<tspan class="val2" dx="6">+12.9% vs greedy</tspan></text>
+    <text class="val" x="770.5" y="331">350.4</text>
+    <text class="val" x="780.0" y="391">358.3<tspan class="val2" dx="6">+21.9%</tspan></text>
+    <text class="val" x="811.6" y="451">371.2<tspan class="val2" dx="6">peak 384.7</tspan></text>
+  </g>
+
+  <!-- zero-loop badges -->
+  <g class="sans ok" text-anchor="end">
+    <text x="1068" y="151">✓ 0</text>
+    <text x="1068" y="211">✓ 0</text>
+    <text x="1068" y="271">✓ 0</text>
+    <text x="1068" y="331">✓ 0</text>
+    <text x="1068" y="391">✓ 0</text>
+    <text x="1068" y="451">✓ 0</text>
+  </g>
+
+  <!-- footnote -->
+  <g class="sans foot">
+    <text x="32" y="540">Mean of 3 passes × 4 prompts, one server per config · Qwen4-35B-A3B NVFP4 pack, int8 KV cache, NVMe latency gate &lt; 0.5 ms · every reply loop-checked.</text>
+    <text x="32" y="557">Deltas are vs the Day-1 stock engine (294.0 sampled, 290.5 greedy).</text>
+    <text x="32" y="574">The FP8Code row runs the Daily flags on a pack 1,188 MiB larger, so 6.4% fewer experts fit in VRAM.</text>
+  </g>
+</svg>

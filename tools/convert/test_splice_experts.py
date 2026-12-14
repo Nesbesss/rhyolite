@@ -314,6 +314,25 @@ class PackTest(unittest.TestCase):
             _, rec = self.check_splice(self.base["fp8"], out, [1, 2], tid, vals, f"fp8 {q}")
             self.assertEqual(rec["splices"][0]["source"]["form"], "fp8")
 
+    def test_rhyolite_and_basalt_pack_names_convert_and_splice_the_same(self):
+        """A pack is read by its header, not its name: .rhyolite (the default name) and .basalt (the older one) convert
+        and splice to the same sections, and either name splices into the other."""
+        d, vals = self.ck["bf16"]
+        base = self.out("base-bf16.rhyolite")
+        convert("--checkpoint", d, "--out", base)
+        r, b = pack_checks(self, base), pack_checks(self, self.base["bf16"])
+        self.assertEqual(r.names(), b.names())
+        for name in b.names():
+            if name != "meta":
+                self.assertEqual(r.sections[name][2], b.sections[name][2], name)
+        fresh = ModelFile(str(self.fresh["q6_k"]))
+        for src, name in ((base, "r-from-r.rhyolite"), (self.base["bf16"], "r-from-b.rhyolite"), (base, "b-from-r.basalt")):
+            out, _ = self.splice(src, d, "3,0", "q6_k", name)
+            s, rec = self.check_splice(src, out, [0, 3], 14, vals, name)
+            self.assertEqual(s.read("experts.layout"), fresh.read("experts.layout"), name)
+            self.assertEqual(s.sections["experts"][2], fresh.sections["experts"][2], name)     # bit for bit
+            self.assertEqual(rec["splices"][0]["base"]["path"], src.name, name)
+
     def test_splice_from_fp8_with_bf16_scales_and_from_fused_bf16(self):
         with tempfile.TemporaryDirectory() as tmp:
             for form in ("fp8bf16", "fused"):
