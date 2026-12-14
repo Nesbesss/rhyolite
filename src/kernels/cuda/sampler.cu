@@ -354,13 +354,29 @@ __device__ __forceinline__ void warp_first(float& bv, int& bi) {
     }
 }
 
+// --exp protected_stats (or --profile): the device counters SamplerParams::verify_stats points at, summed over the
+// process and printed by the host every 256 windows with drawn drafts (sample_tokens_impl).
+enum VerifyStat : int {
+    kStatSingle = 0,         // drawn rows whose list is one token (the Protected build keeps it)
+    kStatProtected = 1,      // drawn rows protected_pick decided
+    kStatExact = 2,          // drawn rows on the exact test (the Protected build's fallback, or the saved build's law)
+    kStatBlockWin = 3,       // block-verified windows
+    kStatBlockDrafts = 4,    // their drafts
+    kStatBlockKept = 5,      // the drafts block verification kept
+    kStatBlockTbt = 6,       // the drafts the rows' own token-by-token tests kept, in the same windows
+    kStatBlockFallback = 7,  // windows the block kernel left to the token-by-token test (a drafted row without a list)
+    kStatN = 8
+};
+
 // Warp 0 owns the completed distribution. The logit array is now free (at least 32 floats).
 // Lanes 16..31 bring the proposal list, lanes 0..15 request target ids and one extra entry for d.
 // Each lower lane finds the first matching proposal lane. We preserve q_of's original float bits.
 __device__ __forceinline__ const float* align_proposals(const int* ids, float* scratch, int n,
                                                          const SamplerParams& p, int t) {
 #if defined(RHYOLITE_SAMPLER_PROTECTED) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    if (t < p.n_drawn && n > 1 && n <= 20 && p.q_n == 16 && p.top_k == 20) {
+    // (--exp protected_any_temp: the Protected law's lists of any top_k up to 20; its old gate, top_k 20)
+    if (t < p.n_drawn && n > 1 && n <= 20 && p.q_n == 16 &&
+        (p.protected_any ? p.top_k > 0 && p.top_k <= 20 : p.top_k == 20)) {
         const int lane = (int) (threadIdx.x & 31);
         const size_t j = (size_t) t * 16 + (lane & 15);
         const int key = lane >= 16 ? p.q_ids[j] : 0;
@@ -396,12 +412,10 @@ __device__ __forceinline__ int protected_pick(const int* ids, Prob prob, Proposa
     // For a chosen leader probability h, all other F_i stay below h-gap.
     // The overlap-maximizing F solves a scalar piecewise-linear equation. Both draws still use
     // the original streams. Probability probes outside this function continue to describe P.
-    if (n > 1 && n <= 20 && qd > 0.0 && p.draw_drafts && !p.greedy && p.q_n == 16 &&
-        p.temperature == 1.f && p.top_k == 20 && p.top_p == 0.95f && p.min_p == 0.f &&
-        p.min_keep == 1 && !p.row_offsets && !p.logit_bias && p.penalty_last_n == 0 &&
-        p.penalty_repeat == 1.f && p.penalty_present == 0.f && p.penalty_freq == 0.f &&
-        p.tfs_z == 0.f && p.typical_p == 0.f && p.top_a == 0.f && p.xtc_prob == 0.f &&
-        p.dyna_low == 0.f && p.dyna_high == 0.f && p.smooth_factor == 0.f &&
+    // The request gate is protected_params_ok (sampler.hpp): with p.protected_any (--exp protected_any_temp=1) any
+    // temperature > 0, top_p in (0, 1] and top_k <= 20, whose final p is still the top_k list cut by top_p and scaled
+    // by the temperature, best first; without it exactly the old gate (temperature 1, top_k 20, top_p 0.95).
+    if (n > 1 && n <= 20 && qd > 0.0 && p.q_n == 16 && protected_params_ok(p, p.protected_any) &&
         prob(0) - prob(1) >= 1.e-4 && !reserved_token(ids[0])) {
         const double p0 = prob(0), q0 = q_of(ids[0], 0);
         const double floor = p0 >= 0.80 ? 0.50 : 0.10;
@@ -480,13 +494,31 @@ __device__ __forceinline__ int protected_pick(const int* ids, Prob prob, Proposa
 /// Row t's token under a drawn draft (one thread, after the row's final distribution: prob(i) for ids[0 .. n), n > 0):
 /// by default, the draft kept with probability min(1, p(d) / q(d)) on the keep stream, else the residual max(p - q, 0) drawn with the
 /// row's own uniform.  `pick`, the plain draw, stands when the residual has no mass left (only by rounding: an empty
-/// residual means p <= q everywhere, which keeps the draft).
+/// residual means p <= q everywhere, which keeps the draft).  A draft tree's row with its node's children
+/// (p.tree_children) takes them in turn instead: specinfer_pick (sampler.hpp).
 template <class Prob>
 __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams& p, int t, int pick,
                           const float* aligned) {
 #if defined(RHYOLITE_SAMPLER_PROTECTED)
-    if (n == 1) return ids[0];
+    if (n == 1) {
+        if (p.verify_stats != nullptr) atomicAdd(&p.verify_stats[kStatSingle], 1ull);
+        return ids[0];
+    }
 #endif
+    if (p.tree_children != nullptr && p.tree_max_children > 1) {
+        // a draft tree's row: its node's children in turn (specinfer_pick), in every build - the one-draft laws below
+        // are not asked
+        if (n > kSelMax || p.q_n > kSpecInferQMax) return pick;
+        const int mc = p.tree_max_children < kSpecInferMaxChildren ? p.tree_max_children : kSpecInferMaxChildren;
+        const uint64_t ctr = row_counter(p, t);
+        double pm[kSelMax];
+        for (int i = 0; i < n; ++i) pm[i] = prob(i);
+        float coin[kSpecInferMaxChildren];
+        for (int m = 0; m < mc; ++m) coin[m] = philox_uniform(p.seed, ctr, kPhiloxTreeKeep + (uint32_t) m);
+        return specinfer_pick(ids, pm, n, p.q_ids + (size_t) t * p.q_n, p.q_p + (size_t) t * p.q_n, p.q_n,
+                              p.tree_children + (size_t) t * p.tree_max_children, mc, coin,
+                              philox_uniform(p.seed, ctr), pick);
+    }
     const int d = p.drafts[t];
     const int* qi = p.q_ids + (size_t) t * p.q_n;
     const float* qp = p.q_p + (size_t) t * p.q_n;
@@ -510,7 +542,10 @@ __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams&
 #else
 #if defined(RHYOLITE_SAMPLER_PROTECTED)
     const int token = protected_pick(ids, prob, q_of, n, p, t, pick, d, pd, qd, keep);
+    if (p.verify_stats != nullptr) atomicAdd(&p.verify_stats[token >= 0 ? kStatProtected : kStatExact], 1ull);
     if (token >= 0) return token;
+#else
+    if (p.verify_stats != nullptr) atomicAdd(&p.verify_stats[kStatExact], 1ull);
 #endif
     if (qd > 0.0 && (pd >= qd || (double) keep * qd < pd)) return d;
 #endif
@@ -528,6 +563,122 @@ __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams&
         if (thr < cum) return ids[i];
     }
     return last >= 0 ? ids[last] : pick;
+}
+
+// ---- block verification (--exp block_verify): each row's list and verifier, then one test of the whole block ------
+// Row t of a block-verified window as the block kernel reads it (sample_tokens_impl's scratch, kBlockVerifyMaxK + 1
+// rows of it per stream).
+struct BlockStashRow {
+    int n;                 // the row's list length (0: none: the block kernel leaves the window to the rows' own tests)
+    int pick;              // the row's plain draw from its p (the bonus row's token when every draft stays)
+    int pad[2];
+    double vd, qd;         // the verifier's and the proposal's probability of the row's draft
+    int ids[kSelMax];
+    double v[kSelMax];     // the verifier: the row's final p, or under RHYOLITE_SAMPLER=protected its Protected law f
+    double q[kSelMax];     // the proposal over ids, normalized over its row
+};
+
+/// Row t's part of a block-verified window, on lane 0 of the row's tail after its own picks (which stand as they are):
+/// its list, its plain draw and the two distributions block_verify_pick reads.  The bonus row (t == n_drawn) leaves its
+/// plain draw alone.  Out of line: the tails do not carry its frame when block verification is off.
+template <class Prob>
+__device__ __noinline__ void block_stash_row(const int* ids, Prob prob, int n, const SamplerParams& p, int t, int plain,
+                                             const float* aligned) {
+    BlockStashRow& s = static_cast<BlockStashRow*>(p.block_rows)[t];
+    s.pick = plain;
+    s.n = 0;
+    s.vd = 0.0;
+    s.qd = 0.0;
+    if (t >= p.n_drawn || n <= 0 || n > kSelMax) return;
+    const int d = p.drafts[t];
+    const int* qi = p.q_ids + (size_t) t * p.q_n;
+    const float* qp = p.q_p + (size_t) t * p.q_n;
+    double qs = 0.0;   // the drafter draws from its row's q_p over this total
+    for (int j = 0; j < p.q_n; ++j)
+        if (qi[j] >= 0 && qp[j] > 0.0f) qs += (double) qp[j];
+    if (!(qs > 0.0)) return;
+    const auto q_norm = [&](int v) {
+        double m = 0.0;
+        for (int j = 0; j < p.q_n; ++j)
+            if (qi[j] == v && qp[j] > 0.0f) m += (double) qp[j];
+        return m / qs;
+    };
+    for (int i = 0; i < n; ++i) {
+        s.ids[i] = ids[i];
+        s.v[i] = prob(i);
+        s.q[i] = q_norm(ids[i]);
+    }
+#if defined(RHYOLITE_SAMPLER_PROTECTED)
+    // the row's Protected law f (protected_law: protected_pick's law as a distribution), wherever protected_pick would
+    // decide the row; the exact p where it would not
+    if (n > 1 && n <= 20 && p.q_n == 16 && protected_params_ok(p, p.protected_any)) {
+        double pp[20], qq[20], f[20];
+        for (int i = 0; i < n; ++i) {
+            pp[i] = prob(i);
+            double qv = 0.0;   // protected_pick's q_of: the aligned lane, or the first matching entry
+            if (aligned != nullptr) qv = (double) aligned[i];
+            else
+                for (int j = 0; j < p.q_n; ++j)
+                    if (qi[j] == ids[i]) { qv = (double) qp[j]; break; }
+            qq[i] = qv;
+        }
+        if (protected_law(ids, pp, qq, n, qs, RHYOLITE_RESERVED_BEGIN, RHYOLITE_RESERVED_END, f))
+            for (int i = 0; i < n; ++i) s.v[i] = f[i];
+    }
+#else
+    (void) aligned;
+#endif
+    for (int i = 0; i < n; ++i)
+        if (ids[i] == d) { s.vd = s.v[i]; break; }
+    s.qd = q_norm(d);
+    s.n = n;
+}
+
+/// The block test of a window, one thread, after every row's tail: the rows' stashes against the drafts by Algorithm 2
+/// (block_verify_pick, sampler.hpp), then out[0 .. n_acc] (the kept drafts, the token after them) and *block_accepted.
+/// The etas are keyed by the window (Philox(seed, row 0's draw index, kPhiloxBlockEta + i)): the test reads those of
+/// rows past the kept ones, whose draw indices the next window's rows take again.  The token after the kept drafts is
+/// drawn with that row's own pick uniform; no row past it is read by anything kept.  A drafted row without a list
+/// (n_keep 0, only with min_p > 1) leaves the window to the token-by-token test: the rows' picks stand and
+/// *block_accepted gets their count.
+__global__ void __launch_bounds__(32) sampler_block_verify_kernel(const SamplerParams p, int n_tokens,
+                                                                   int* __restrict__ out) {
+    if (threadIdx.x != 0) return;
+    const int K = p.n_drawn;
+    const BlockStashRow* st = static_cast<const BlockStashRow*>(p.block_rows);
+    int tbt = 0;   // the rows' own (token-by-token) count: the first row whose pick is not its draft
+    while (tbt < K && out[tbt] == p.drafts[tbt]) ++tbt;
+    bool ok = K >= 1 && K <= kBlockVerifyMaxK && n_tokens == K + 1;
+    BlockVerifyRow rows[kBlockVerifyMaxK + 1];
+    for (int i = 0; ok && i <= K; ++i) {
+        const BlockStashRow& s = st[i];
+        if (i < K && s.n <= 0) ok = false;
+        rows[i].n = s.n;
+        rows[i].ids = s.ids;
+        rows[i].v = s.v;
+        rows[i].q = s.q;
+        rows[i].vd = s.vd;
+        rows[i].qd = s.qd;
+        rows[i].pick = s.pick;
+    }
+    int acc = tbt;
+    if (ok) {
+        float eta[kBlockVerifyMaxK], u[kBlockVerifyMaxK + 1];
+        for (int i = 0; i < K; ++i) eta[i] = philox_uniform(p.seed, p.counter, kPhiloxBlockEta + (uint32_t) i);
+        for (int i = 0; i <= K; ++i) u[i] = philox_uniform(p.seed, row_counter(p, i));
+        int y = out[0];
+        acc = block_verify_pick(rows, K, eta, u, &y);
+        block_verify_write(p.drafts, acc, y, out);
+    }
+    *p.block_accepted = acc;
+    if (p.verify_stats != nullptr) {
+        atomicAdd(&p.verify_stats[ok ? kStatBlockWin : kStatBlockFallback], 1ull);
+        if (ok) {
+            atomicAdd(&p.verify_stats[kStatBlockDrafts], (unsigned long long) K);
+            atomicAdd(&p.verify_stats[kStatBlockKept], (unsigned long long) acc);
+            atomicAdd(&p.verify_stats[kStatBlockTbt], (unsigned long long) tbt);
+        }
+    }
 }
 
 // The horde/koboldcpp list filters, after top_k and before top_p (koboldcpp's default order: top_k, top_a,
@@ -765,12 +916,14 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
             cum += ex[i];
             if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
         }
+        const int plain = pick;
         if (t < p.n_drawn && n_keep > 0) {
             pick = drawn_pick(sel_ids, [&](int i) { return ex[i]; }, n_keep, p, t, pick, aligned);
             for (int i = 0; i < n_keep; ++i)
                 if (sel_ids[i] == pick) { pi = i; break; }
         }
         out[t] = pick;
+        if (p.block_rows != nullptr) block_stash_row(sel_ids, [ex](int i) { return ex[i]; }, n_keep, p, t, plain, aligned);
         if constexpr (kProb) *prob_out = n_keep > 0 ? (float) ex[pi] : 1.0f;
         if (qprob != nullptr && t < nq) {
             const int q = query[t];
@@ -1375,6 +1528,8 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
         });
         out[t] = t < p.n_drawn && n_keep > 0 ? drawn_pick(ts.id, [&](int i) { return ts.e2[i]; }, n_keep, p, t, ts.id[pi], aligned)
                                               : ts.id[pi];
+        if (p.block_rows != nullptr)
+            block_stash_row(ts.id, [e2 = ts.e2](int i) { return e2[i]; }, n_keep, p, t, ts.id[pi], aligned);
         if (qprob != nullptr && t < nq) {
             const int q = query[t];
             float pq = 0.0f;
@@ -2099,6 +2254,120 @@ void ensure_dynamic_smem(const void* func, int slot, unsigned shmem) {
         (void) cudaGetLastError();
 }
 
+// ---- the draft-verification experiments' host side ---------------------------------------------------------------
+// --exp protected_any_temp (Protected build, default 1): the Protected law at any temperature / top_p / top_k <= 20;
+// 0 keeps its old gate (temperature 1, top_k 20, top_p 0.95) for A/B.
+bool protected_any_flag() {
+#if defined(RHYOLITE_SAMPLER_PROTECTED)
+    static const bool on = basalt::core::exp_flag("protected_any_temp", 1.0) != 0.0;
+    return on;
+#else
+    return false;
+#endif
+}
+
+// --exp protected_stats=1 (or --profile): the device counters (VerifyStat), one set per device, copied back every 256
+// calls with drawn drafts behind the stream's work and printed at the next call that finds the copy done - no call
+// waits for it.  The counts are the process's totals.
+unsigned long long* verify_stats_window(cudaStream_t cs) {
+    static const bool on =
+        basalt::core::exp_flag("protected_stats", 0.0) != 0.0 || basalt::core::diagnostics().profile;
+    if (!on) return nullptr;
+    struct Slot {
+        unsigned long long* dev = nullptr;
+        unsigned long long* host = nullptr;   // pinned: the copy's target
+        cudaEvent_t copied = nullptr;
+        uint64_t calls = 0;
+        bool pending = false, failed = false;
+    };
+    constexpr int kDevices = 16;
+    static std::mutex mu;
+    static Slot slots[kDevices];
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kDevices) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    Slot& sl = slots[device];
+    if (sl.failed) return nullptr;
+    if (sl.dev == nullptr) {
+        constexpr size_t bytes = kStatN * sizeof(unsigned long long);
+        if (cudaMalloc((void**) &sl.dev, bytes) != cudaSuccess || cudaMemsetAsync(sl.dev, 0, bytes, cs) != cudaSuccess ||
+            cudaMallocHost((void**) &sl.host, bytes) != cudaSuccess ||
+            cudaEventCreateWithFlags(&sl.copied, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            sl.failed = true;
+            basalt::log::warn("basalt", "--exp protected_stats: the counters could not be made; no stats");
+            return nullptr;
+        }
+        std::memset(sl.host, 0, bytes);
+    }
+    if (sl.pending && cudaEventQuery(sl.copied) == cudaSuccess) {
+        sl.pending = false;
+        const unsigned long long* c = sl.host;
+        const unsigned long long rows = c[kStatSingle] + c[kStatProtected] + c[kStatExact];
+        const double win = (double) (c[kStatBlockWin] > 0 ? c[kStatBlockWin] : 1);
+        const double tbt = (double) c[kStatBlockTbt], kept = (double) c[kStatBlockKept];
+        basalt::log::info("basalt verify_stats",
+                          "drawn rows %llu: protected law %llu (%.1f%%), exact fallback %llu (%.1f%%), one-token lists %llu | "
+                          "block_verify windows %llu (left to token-by-token %llu): drafts %llu, kept %llu (%.3f/window) "
+                          "vs token-by-token %llu (%.3f/window, %+.2f%%)",
+                          rows, c[kStatProtected], rows > 0 ? 100.0 * (double) c[kStatProtected] / (double) rows : 0.0,
+                          c[kStatExact], rows > 0 ? 100.0 * (double) c[kStatExact] / (double) rows : 0.0,
+                          c[kStatSingle], c[kStatBlockWin], c[kStatBlockFallback], c[kStatBlockDrafts],
+                          c[kStatBlockKept], kept / win, c[kStatBlockTbt], tbt / win,
+                          tbt > 0.0 ? 100.0 * (kept - tbt) / tbt : 0.0);
+    }
+    if (++sl.calls % 256 == 0 && !sl.pending) {
+        if (cudaMemcpyAsync(sl.host, sl.dev, kStatN * sizeof(unsigned long long), cudaMemcpyDeviceToHost, cs) ==
+                cudaSuccess &&
+            cudaEventRecord(sl.copied, cs) == cudaSuccess)
+            sl.pending = true;
+        else
+            (void) cudaGetLastError();
+    }
+    return sl.dev;
+}
+
+// Block verification's per-row scratch (BlockStashRow, kBlockVerifyMaxK + 1 rows), one per (device, stream) like the
+// split's; never freed.  nullptr when the memory cannot be had (the window is then verified token by token).
+void* block_rows_scratch(void* stream) {
+    struct Slot { int device; void* stream; void* ptr; };
+    static std::mutex mu;
+    static std::vector<Slot> slots;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    for (const Slot& sl : slots)
+        if (sl.device == device && sl.stream == stream) return sl.ptr;
+    void* d = nullptr;
+    if (cudaMalloc(&d, (size_t) (kBlockVerifyMaxK + 1) * sizeof(BlockStashRow)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    slots.push_back({device, stream, d});
+    return d;
+}
+
+// Whether the window is a block the block test takes (SamplerParams::block_accepted): one drawn draft per row before
+// the bonus row, no tree, no row offsets, the narrow path, a stream that is not being captured (the scratch is made
+// on first use).  The 502 law is not a distribution the test can be given: its windows stay token by token.
+bool block_verify_ok(const SamplerParams& p, int n_tokens, int k, int split, void* stream) {
+#if defined(RHYOLITE_SAMPLER_502)
+    (void) p; (void) n_tokens; (void) k; (void) split; (void) stream;
+    return false;
+#else
+    return p.block_accepted != nullptr && !p.greedy && p.temperature > 0.0f && p.draw_drafts && p.n_drawn >= 1 &&
+           p.n_drawn <= kBlockVerifyMaxK && n_tokens == p.n_drawn + 1 && p.drafts != nullptr && p.q_ids != nullptr &&
+           p.q_p != nullptr && p.q_n > 0 && (p.tree_children == nullptr || p.tree_max_children <= 1) &&
+           p.row_offsets == nullptr && k <= kSelMax && split != 3 && !stream_capturing(stream);
+#endif
+}
+
 void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                         const SamplerParams& p, int* out, const int* query, int n_query, float* qprob, void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return;
@@ -2112,6 +2381,12 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
                                ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned)   // the penalty bitmap
                                : 0;
     const cudaStream_t cs = (cudaStream_t) stream;
+    // the call's own params: the --exp experiments' fields (sampler.hpp) are the sampler's to set, never the caller's
+    SamplerParams pl = p;
+    pl.protected_any = protected_any_flag();
+    pl.verify_stats = nullptr;
+    pl.block_rows = nullptr;
+    if (!(p.greedy || p.temperature <= 0.0f) && p.n_drawn > 0) pl.verify_stats = verify_stats_window(cs);
     if (p.greedy || p.temperature <= 0.0f) {
         // Without penalties (shmem == 0: no window) with cluster support, a cluster of CTAs per token - the same token; see
         // `sampler_greedy_cluster_kernel`.
@@ -2120,7 +2395,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
         if (!(shmem == 0 && p.logit_bias == nullptr && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream))) {
             ensure_dynamic_smem((const void*) sampler_greedy_kernel, 0, shmem);
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, cs>>>(
-                logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
+                logits, n_vocab, history, history_len, pl, p.penalty_last_n, p.penalty_last_n, out);
         }
     } else {
         // The split top_k over 4,096-logit blocks (61 per row for 248,320 logits).  The one-block kernel when the
@@ -2139,24 +2414,35 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
             basalt::log::error("basalt", "sample_tokens: drawn drafts on the wide path (a list of %d)", k);
             std::exit(1);
         }
+        // --exp block_verify: the rows' tails leave their lists in the scratch and one more launch tests the block
+        // (sampler_block_verify_kernel); otherwise nothing of it runs
+        bool block = false;
+        if (pl.block_accepted != nullptr) {
+            block = block_verify_ok(pl, n_tokens, k, split, stream) && (pl.block_rows = block_rows_scratch(stream)) != nullptr;
+            if (!block) {
+                pl.block_accepted = nullptr;
+                pl.block_rows = nullptr;
+            }
+        }
         if (k > kSelMax || split == 3) {
-            sample_wide(logits, n_tokens, n_vocab, history, history_len, p, k, out, query, n_query, qprob, stream);
+            sample_wide(logits, n_tokens, n_vocab, history, history_len, pl, k, out, query, n_query, qprob, stream);
         } else if (scratch == nullptr) {
             ensure_dynamic_smem((const void*) sampler_one_block_kernel, 1, shmem);
             sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, cs>>>(
-                logits, n_vocab, history, history_len, p, out, query, n_query, qprob);
+                logits, n_vocab, history, history_len, pl, out, query, n_query, qprob);
         } else if (split == 2 && k <= kSortSpan) {
-            sampler_sort_kernel<<<grid, kSortWarps * 32, 0, cs>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
+            sampler_sort_kernel<<<grid, kSortWarps * 32, 0, cs>>>(logits, n_vocab, history, history_len, pl, k, n_blocks,
                                                                   scratch, done, out, query, n_query, qprob);
         } else if (split >= 1) {
-            sampler_fused_kernel<8, 16><<<grid, 512, 0, cs>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
+            sampler_fused_kernel<8, 16><<<grid, 512, 0, cs>>>(logits, n_vocab, history, history_len, pl, k, n_blocks,
                                                               scratch, done, out, query, n_query, qprob);
         } else {
-            sampler_split_part_kernel<<<grid, kSplitWarps * 32, 0, cs>>>(logits, n_vocab, history, history_len, p, k,
+            sampler_split_part_kernel<<<grid, kSplitWarps * 32, 0, cs>>>(logits, n_vocab, history, history_len, pl, k,
                                                                           n_blocks, scratch);
-            sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, cs>>>(scratch, n_blocks, n_vocab, p, k, out,
+            sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, cs>>>(scratch, n_blocks, n_vocab, pl, k, out,
                                                                           query, n_query, qprob);
         }
+        if (block) sampler_block_verify_kernel<<<1, 32, 0, cs>>>(pl, n_tokens, out);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -2231,6 +2517,67 @@ void sample_tokens_probe(const float* logits, int n_tokens, int n_vocab, const i
                          const SamplerParams& p, int* out, const int* query, int n_query, float* qprob, void* stream) {
     sample_tokens_impl(kEngineSplit, logits, n_tokens, n_vocab, history, history_len, p, out, query, n_query, qprob,
                        stream);
+}
+
+bool sampler_protected_build() {
+#if defined(RHYOLITE_SAMPLER_PROTECTED)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool sampler_protected_applies(const SamplerParams& p) {
+    return sampler_protected_build() && protected_params_ok(p, protected_any_flag());
+}
+
+// The sampled path's kernels keep the Protected law's and the block test's double arrays in their stack frames: more
+// than CUDA's default 1 KiB a thread in a Protected build (the sorted split's tail) and for the block test in any build.
+// A launch that needs more local memory than the context holds resizes it, and the resize waits for the device to go
+// idle - inside a verify window, whose kernels wait for the thread making that launch (the early sample), it never
+// does.  So the stack limit takes the largest of these kernels' frames once per device, where nothing waits.
+bool sampler_reserve_stack() {
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::mutex mu;
+    static std::vector<int> done;
+    std::lock_guard<std::mutex> lock(mu);
+    for (const int d : done)
+        if (d == device) return true;
+    const void* const fns[] = {
+        (const void*) sampler_greedy_kernel,           (const void*) sampler_greedy_cluster_kernel,
+        (const void*) sampler_greedy_top_prob_cluster_kernel, (const void*) sampler_one_block_kernel,
+        (const void*) sampler_sort_kernel,             (const void*) sampler_fused_kernel<8, 16>,
+        (const void*) sampler_split_part_kernel,       (const void*) sampler_split_merge_kernel,
+        (const void*) sampler_block_verify_kernel,     (const void*) sampler_wide_keys_kernel,
+        (const void*) sampler_wide_terms_kernel,       (const void*) sampler_wide_scan_kernel,
+        (const void*) sampler_wide_search_kernel,      (const void*) sampler_wide_out_kernel};
+    size_t need = 0;
+    for (const void* f : fns) {
+        cudaFuncAttributes fa{};
+        if (cudaFuncGetAttributes(&fa, f) == cudaSuccess) need = fa.localSizeBytes > need ? fa.localSizeBytes : need;
+        else (void) cudaGetLastError();
+    }
+    size_t have = 0;
+    if (cudaDeviceGetLimit(&have, cudaLimitStackSize) != cudaSuccess) {
+        (void) cudaGetLastError();
+        have = 0;
+    }
+    if (need > have) {
+        if (cudaDeviceSetLimit(cudaLimitStackSize, need) != cudaSuccess) {
+            (void) cudaGetLastError();
+            basalt::log::warn("basalt", "sampler: the stack limit stays %zu bytes a thread (its kernels need %zu): a sampled "
+                                        "window may wait for a local memory resize", have, need);
+            return false;
+        }
+        basalt::log::info("basalt", "sampler: stack limit %zu -> %zu bytes a thread on device %d (the sampled path's kernels)",
+                          have, need, device);
+    }
+    done.push_back(device);
+    return true;
 }
 
 void sample_tokens_split(int split, const float* logits, int n_tokens, int n_vocab, const int* history,

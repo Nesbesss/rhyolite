@@ -42,4 +42,32 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
 /// counts (device, optional): [3] entries, [4] entries picked only because of the bias, [5] entries no GPU holds (added to).
 void route_prior_top10(const float* logits, const ResidentTabs& held, float lambda, int32_t* ids, float* weights, int n_tok,
                        unsigned long long* counts, void* stream);
+
+struct DmRouteArgs;   // dec_moe.hpp
+/// The short single-card route's three launches as one (2048 wide, 256 experts, top 8, at most eight tokens):
+/// bf16_gemv_fp32_mmvf_pair's rows (the router's logits and the shared expert's gate input), native_router_multi's
+/// selection and dec_moe_route's mode-3 launch (CUDA0's plan and the packed q8_1 rows dec_moe_nvfp4 reads).  Every
+/// output has the bits of the three launches: the rows are the pair kernel's blocks, the last block to finish them
+/// selects and plans, and the blocks quantize the input as that route kernel does.
+struct RouteFusedArgs {
+    const float* x = nullptr;            ///< device [n_tok, 2048]: the FFN input, also the plan's `x`
+    const uint16_t* w_router = nullptr;  ///< device [256, 2048] BF16
+    const uint16_t* w_gate = nullptr;    ///< device [2048] BF16: the shared expert's gate input row
+    float* logits = nullptr;             ///< device [n_tok, 256]
+    int32_t* ids = nullptr;              ///< device [n_tok, 8], also the plan's `ids`
+    float* weights = nullptr;            ///< device [n_tok, 8]
+    float* gate = nullptr;               ///< device [n_tok]: the gate input's dot, or its sigmoid
+    /// `gate` holds sigmoid(dot) as shared_expert_multi forms it before its product (what dec_moe_combine's
+    /// shared_gate takes); false: the dot itself, as bf16_gemv_fp32_mmvf_pair leaves it
+    bool gate_sigmoid = false;
+    bool norm = true;                    ///< native_router_multi's `norm`
+    int n_tok = 0;
+    unsigned int* arrive = nullptr;      ///< device: one word, zero before the first launch and left zero by each
+};
+/// Whether native_router_fused is built for these widths.
+bool native_router_fused_supported(int64_t n_tok, int64_t n_embd, int64_t n_expert, int64_t k);
+/// `plan`: dec_moe_route's arguments for the mode-3 launch this replaces (its residency row, cache, plan and `xq`; `ids`
+/// and `x` are `a`'s; no peer of any kind).  A programmatic dependent inside a PdlScope: the weights are staged before
+/// the kernels before it on the stream end.
+void native_router_fused(const RouteFusedArgs& a, const DmRouteArgs& plan, void* stream);
 }

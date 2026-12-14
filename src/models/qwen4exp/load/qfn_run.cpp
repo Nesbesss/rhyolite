@@ -3,6 +3,7 @@
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/cuda_cc.hpp"
+#include "basalt/core/f4_rows.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/shipped_profiles.hpp"
@@ -28,6 +29,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::ModelSources srcs;
     basalt::core::ModelFile model_file;
     bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
+    int64_t pack_layers = 0;   // the pack's layer count (its geometry)
     {
         std::string merr;
         if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr)) {
@@ -47,6 +49,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
             dense_pack = gm.dense();
+            pack_layers = gm.n_layers;
             if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing
                 o.expert_cache = 0;
                 o.no_pool = true;
@@ -139,6 +142,25 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
         std::string i8err;
         if (!dense_i8.open(model_file.meta().get("dense_i8"), index_names, i8err)) return fatal_start_error(o.model + ": " + i8err);
+        // --exp dense_nvfp4: a tier of them in a 4-bit form made at load, planned before anything is sized, so what it
+        // saves is free memory when the expert cache is sized
+        DenseI8::F4Flags f4;
+        if (const std::string bad = DenseI8::f4_flags(f4); !bad.empty()) return fatal_start_error(bad);
+        if (f4.tier > 0) {
+            if (o.gpus.mode != basalt::program::GpuMode::One)
+                return fatal_start_error(std::string("--exp dense_nvfp4 runs on one GPU: gpu-mode ") +
+                                         basalt::program::gpu_mode_name(o.gpus.mode) +
+                                         " is not built for it (its layer split, prompt split and split GDN read int8 rows)");
+            if (dense_i8.empty()) {
+                basalt::log::warn("basalt generate", "--exp dense_nvfp4: %s holds no int8 projections (meta.dense_i8): "
+                                  "nothing to convert", o.model.c_str());
+            } else {
+                dense_i8.plan_f4(f4.tier, f4.skip_edges, pack_layers, f4.cb, f4.search);
+                basalt::core::f4row_set_search(f4.search);
+                // the prompt path dequantizes each 4-bit weight to int8 rows right before its product
+                basalt::prefill::Prefill::set_f4_scratch(dense_i8.f4_plan().max_codes, dense_i8.f4_plan().max_in);
+            }
+        }
     }
     // ---- two or more cards: what they do together is the user's gpu-mode (one card: nothing to choose, and no other card is
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later

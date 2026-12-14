@@ -214,4 +214,29 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// last `window` cells: ids[q * ids_stride + j] = max(0, n_kv - window) + j and the record's width = the count.
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream);
 
+/// Compact paged QSA KV cells, indexer raw keys, K-rope positions, and PLE history snapshot along an accepted tree path
+/// (`path[k] -> k` for `k = 1..len-1`, `path[k] >= k`) so the standard commit graph commits the winning branch verbatim.
+struct QsaTreeCompactPlan {
+    static constexpr int kMaxLayers = 16;
+    const int32_t* page_table[kMaxLayers] = {};
+    int8_t* k_q[kMaxLayers] = {};
+    int8_t* v_q[kMaxLayers] = {};
+    uint16_t* k_scale[kMaxLayers] = {};
+    uint16_t* v_scale[kMaxLayers] = {};
+    uint16_t* k_pool[kMaxLayers] = {};
+    uint16_t* v_pool[kMaxLayers] = {};
+    uint8_t* k_q4[kMaxLayers] = {};
+    uint8_t* v_q4[kMaxLayers] = {};
+    int n_layers = 0, n_kv_heads = 0, page_size = 0, head_dim = 0, q8_group = 64, q4_row_bytes = 0;
+    int64_t pos0 = 0;
+    float* idx_raw_L = nullptr;
+    int idx_mt = 0, idx_dim = 0;
+    int32_t* pos_k = nullptr;
+    float* hist_snap = nullptr;
+    int64_t hist_floats = 0;
+    int32_t path[8] = {};
+    int len = 0;
+};
+void qsa_compact_tree(const QsaTreeCompactPlan& plan, void* stream);
+
 }  // namespace basalt::kernels

@@ -36,12 +36,25 @@ bool DenseI8::place(const basalt::core::ModelFile& mf, basalt::core::WeightTable
         c.bytes = t.in * t.out;
         c.dev = codes;
         c.device = dev;
+        // the 4-bit form is made from the int8 rows as they are read (basalt/core/f4_rows.hpp)
+        if (t.f4())
+            c.conv = t.fmt == basalt::kernels::kNativeF4RowNL ? basalt::core::Conv::I8ToF4NL : basalt::core::Conv::I8ToF4E2M1;
         reads.add(c);
         basalt::core::LoadItem sc = c;
         sc.off = r.offset + t.scales_offset;
         sc.bytes = t.out * 4;
         sc.dev = scales;
+        sc.conv = basalt::core::Conv::Copy;
         reads.add(sc);
+        if (t.f4()) {
+            // the tensor's only copy: decode reads it as a native matrix, the prompt path its int8 rows dequantized
+            // from it (no WeightRef::i8)
+            if (!wt.set_native(t.name, codes, t.fmt, q8_1)) {
+                err = "dense_i8: " + t.name + " also has GGUF blocks loaded";
+                return false;
+            }
+            continue;
+        }
         wt.set_i8(t.name, codes, scales);
         // decode reads the same copy as a native matrix of the int8-row form, the scales right after the codes
         if (q8_1 != nullptr && basalt::core::NativeDense::projection_name(t.name) &&

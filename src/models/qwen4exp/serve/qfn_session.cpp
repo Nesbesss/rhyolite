@@ -289,6 +289,8 @@ Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSession::own_window(const float* chance, int n) const {
     const int cap = e_.df_on ? e_.S : e_.S_mtp;
+    if (solo_now() && e_.df_on && e_.dflash2.has_tree(e_.solo_b_ >= 0 ? e_.solo_b_ : 0))
+        return std::min(cap, 1 + n);
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
     static const bool drawn_table = basalt::core::exp_flag("dflash_drawn_cum", 1) != 0;

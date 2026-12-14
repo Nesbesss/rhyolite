@@ -107,7 +107,40 @@ struct AttnArgs {
     float* attn_gated;
     void* xq;                  // non-null (with the gated output): the gated rows' q8_1 blocks
     int n_rows = 0;            // verify_attn without SEG: the rows (all of one sequence)
+    const int32_t* tree_meta = nullptr;   // optional [32]: [0]=is_tree, [1]=pos0, [2..9]=parent, [10..17]=depth
 };
+
+// A branching tree window's row (tree_meta, a solo window of up to 8 rows; node t's K/V sit in cell pos0 + t) attends
+// over the cells a chain row of its depth would: entries [0, pos0) are the prefix's cells, entry pos0 + j the cell of
+// its ancestor at depth j (itself at j = depth), width pos0 + depth + 1.  The entries, so the tiles, spans, chunks and
+// sums, are the chain row's, and so are its bits.  width < 0: not a tree row.
+struct TreeRow {
+    int pos0 = 0, width = -1;
+    uint32_t anc = 0;          // nibble j: the node at depth j of the row's path (nibble 0: the root, node 0)
+};
+__device__ __forceinline__ TreeRow tree_row_of(const int32_t* meta, int row) {
+    TreeRow tr;
+    if (meta == nullptr || row < 0 || row >= 8 || __ldg(meta) == 0) return tr;
+    uint32_t par = 0;   // nibble t: node t's parent (15: none)
+#pragma unroll
+    for (int t = 1; t < 8; ++t) par |= (uint32_t) (__ldg(meta + 2 + t) & 15) << (4 * t);
+    // A tree node's depth is at most its index and its parent is an earlier node; the clamps only keep a malformed
+    // record among the row's own cells (pos0 .. pos0 + row), which the window appended.
+    const int depth = min(max(__ldg(meta + 10 + row), 0), row);
+    int u = row;
+    for (int j = depth; j > 0; --j) {
+        tr.anc |= (uint32_t) u << (4 * j);
+        const int p = (int) ((par >> (4 * u)) & 15u);
+        u = p < u ? p : 0;
+    }
+    tr.pos0 = __ldg(meta + 1);
+    tr.width = tr.pos0 + depth + 1;
+    return tr;
+}
+// entry e (< width) of a tree row: its cell
+__device__ __forceinline__ int tree_cell(const TreeRow& tr, int e) {
+    return e < tr.pos0 ? e : tr.pos0 + (int) ((tr.anc >> (4 * min(e - tr.pos0, 7))) & 7u);
+}
 
 // k8 of the row's dimensions [d0, d0+8) as the reference's load8 computes them
 template <int KV_MODE>
@@ -166,9 +199,11 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
     // this block's cell ids are requested before the width is known (ids past the width are read in bounds and
-    // unused), then the query heads' registers (8 of the 256 dimensions per lane)
-    const int cell = (t < CHUNK && c0 + t < a.cap) ? ids[c0 + t] : 0;
-    const int n_ids = __ldg(step + kStepWidth);
+    // unused), then the query heads' registers (8 of the 256 dimensions per lane).  A tree row's cells are its path's.
+    const int id = (t < CHUNK && c0 + t < a.cap) ? ids[c0 + t] : 0;
+    const TreeRow tree = tree_row_of(SEG ? nullptr : a.tree_meta, qi);
+    const int cell = tree.width >= 0 ? tree_cell(tree, c0 + t) : id;
+    const int n_ids = tree.width >= 0 ? tree.width : __ldg(step + kStepWidth);
     float qr[G][8];
 #pragma unroll
     for (int h = 0; h < G; ++h) {
@@ -370,7 +405,8 @@ __device__ __forceinline__ void attn_merge_dev(const AttnArgs& a, int h, int qi,
     const float* part_acc = a.scratch + (size_t) qi * (size_t) a.stride;
     const float* part_m = part_acc + (size_t) a.n_chunks * a.n_kv_heads * G * HD;
     const float* part_l = part_m + (size_t) a.n_chunks * a.n_kv_heads * G;
-    const int n_ids = __ldg(a.steps + (size_t) qi * kStepCount + kStepWidth);
+    const TreeRow tree = tree_row_of(a.tree_meta, qi);   // a tree row: the chunks its path's width reaches
+    const int n_ids = tree.width >= 0 ? tree.width : __ldg(a.steps + (size_t) qi * kStepCount + kStepWidth);
     const int chunk_cells = a.chunk > 0 ? a.chunk : DT * draft_tpc(n_ids);
     const int nc = min(a.n_chunks, (n_ids + chunk_cells - 1) / chunk_cells);
     const int kvh = h / G, hl = h % G;
@@ -825,10 +861,13 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             first = rw.first;
             len = rw.len;
         }
-        // the packet of RP rows z falls in; it runs as one block when every row selects its whole prefix
+        // the packet of RP rows z falls in; it runs as one block when every row selects its whole prefix.  A tree
+        // window's rows read different cells (each its own path's), so each runs alone.
+        const bool tree_on = !SEG && a.tree_meta != nullptr && __ldg(a.tree_meta) != 0;
+        const TreeRow tree = tree_row_of(tree_on ? a.tree_meta : nullptr, z);
         const int leader = first + (z - first) / RP * RP;
         const int pend = min(leader + RP, first + len);
-        bool all_prefix = true;
+        bool all_prefix = !tree_on;
         int max_ids = 0;
         for (int r = leader; r < pend; ++r) {
             const int32_t* st = a.steps + (size_t) r * kStepCount;
@@ -840,7 +879,7 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         if (!all_prefix) {
             r0 = z;
             nr = 1;
-            max_ids = __ldg(a.steps + (size_t) z * kStepCount + kStepWidth);
+            max_ids = tree.width >= 0 ? tree.width : __ldg(a.steps + (size_t) z * kStepCount + kStepWidth);
         } else if (z != leader) {
             return;
         }
@@ -851,8 +890,8 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         const int32_t* ids = a.ids + (size_t) r0 * a.cap;
         const int g = warp >> 1, w = warp & 1;   // this warp's row of the packet and its 16 entries of each tile
         const bool live = g < nr && g < RP;
-        const int row = r0 + (live ? g : 0);
-        const int n_ids = __ldg(a.steps + (size_t) row * kStepCount + kStepWidth);
+        const int row = r0 + (live ? g : 0);   // z itself when the row runs alone (a tree row's `tree` is row's)
+        const int n_ids = tree.width >= 0 ? tree.width : __ldg(a.steps + (size_t) row * kStepCount + kStepWidth);
         // the query heads as the B operand (dimensions x heads), fp16
         uint32_t qf[HD / 16][2];
         {
@@ -869,7 +908,7 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             const int e = e0 + j;
             int r = -1;
             if (e < max_ids) {
-                const int cell = all_prefix ? e : __ldg(ids + e);
+                const int cell = all_prefix ? e : tree.width >= 0 ? tree_cell(tree, e) : __ldg(ids + e);
                 const int page = pools.page_table[cell / a.page_size];
                 if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
             }
@@ -1060,7 +1099,8 @@ __global__ void __launch_bounds__(THREADS) verify_attn_merge(AttnArgs a) {
     const float* part_acc = a.scratch + (size_t) qi * (size_t) a.stride;
     const float* part_m = part_acc + (size_t) a.n_chunks * a.n_kv_heads * G * HD;
     const float* part_l = part_m + (size_t) a.n_chunks * a.n_kv_heads * G;
-    const int n_ids = __ldg(a.steps + (size_t) qi * kStepCount + kStepWidth);
+    const TreeRow tree = tree_row_of(a.tree_meta, qi);   // a tree row: the spans its path's width reaches
+    const int n_ids = tree.width >= 0 ? tree.width : __ldg(a.steps + (size_t) qi * kStepCount + kStepWidth);
     const int nc = min(a.n_chunks, (n_ids + VSPAN - 1) / VSPAN);
     const int kvh = h / G, hl = h % G;
     float mx = -INFINITY;
@@ -1179,7 +1219,7 @@ bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s) {
 
 void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                   const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream, const float* q_full,
-                  float* attn_gated, void* xq, void* merge_after) {
+                  float* attn_gated, void* xq, void* merge_after, const int32_t* tree_meta) {
     if (n_q <= 0) return;
     if (!Q4_NS::qsa_dec_attn_supported(pools, s) || cap <= 0 || !scratch || !ids || !steps || n_q > 65535) {
         basalt::log::error("basalt", "qsa_dec_attn: unsupported geometry, pools or buffers");
@@ -1197,6 +1237,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     a.attn_gated = q_full != nullptr ? attn_gated : nullptr;
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
+    a.tree_meta = tree_meta;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     if (mode == 6) {   // NVFP4 stores rotated keys, so the unrotated draft path never uses it.
         constexpr size_t bytes = sizeof(ChunkSmem<6>);

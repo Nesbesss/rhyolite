@@ -99,6 +99,13 @@ public:
     void i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const I8Out* outs, int n,
                   prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store);
 
+    /// The caller-owned buffer a 4-bit row-scaled weight (kNativeF4Row, kNativeF4RowNL: --exp dense_nvfp4) is
+    /// dequantized into as int8 rows right before the int8 product that reads them (prefill/projection.cpp's
+    /// dense_proj); none (null) without that form.  Its own buffer: i8_multi's split-K sums take the scratch.
+    void bind_f4(void* buf, size_t bytes) { f4_ = buf; f4_bytes_ = bytes; }
+    void* f4_scratch() const { return f4_; }
+    size_t f4_scratch_bytes() const { return f4_bytes_; }
+
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
 
@@ -115,6 +122,8 @@ private:
     int64_t nat_elems_ = 0;
     void* i8_act_ = nullptr;      ///< the activations' int8 plane (bind_i8)
     size_t i8_act_bytes_ = 0;
+    void* f4_ = nullptr;          ///< the 4-bit weights' int8 rows (bind_f4)
+    size_t f4_bytes_ = 0;
 
     void* handle_ = nullptr;
     void* lt_ = nullptr;          ///< off the main card: the cublasLt handle the main card's algorithms run through

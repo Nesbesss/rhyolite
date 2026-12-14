@@ -52,6 +52,7 @@ struct PleWindowArgs {
     const SegRow* segs = nullptr;
     float* scratch = nullptr;           ///< 2 * T * 10240 floats
     int T = 0;
+    const int32_t* tree_meta = nullptr; ///< optional [32]: [0]=is_tree, [2..9]=parent[0..7]
 };
 void native_ple_window(const PleWindowArgs& a, const PleWeights& w, void* stream);
 

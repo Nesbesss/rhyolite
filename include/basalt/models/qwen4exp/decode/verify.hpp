@@ -24,11 +24,15 @@
 #include <functional>
 #include <cstdio>
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
@@ -174,6 +178,60 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Optional speculative tree topology for the next solo `run()` (cleared automatically by `run_begin`).
+    struct TreeSpec {
+        const int32_t* parent = nullptr;       // [n_nodes]: -1 for root, 0..t-1 for node t
+        const int32_t* depth = nullptr;        // [n_nodes]: 0 for root, depth[parent[t]] + 1
+        const uint32_t* mask = nullptr;        // [n_nodes]: ancestor bitmask including self
+        const int32_t* primary_tok = nullptr;  // [n_nodes]: primary drawn child token for node t, or -1 for leaf
+        int n_nodes = 0;
+    };
+    void set_tree(const TreeSpec* t) {
+        if (t != nullptr && t->n_nodes > 1) { tree_spec_ = *t; tree_spec_on_ = true; }
+        else tree_spec_on_ = false;
+    }
+    /// The children the node of each row drew, for the next solo run() of a multi-child draft tree's window (the
+    /// drafter's tree_children: [rows][kernels::kSpecInferMaxChildren], -1 after a node's last): the drawn rows' sampler
+    /// tests them in turn (SamplerParams::tree_children) in place of the one draft a row.  The rows are the window's,
+    /// a tree's (set_tree) or a chain's (row t is node t).  nullptr: none.  Cleared by run_begin, like the tree.
+    void set_tree_children(const int32_t* children, int rows) {
+        tree_child_on_ = children != nullptr && rows > 0 && rows <= 8;
+        if (tree_child_on_) {
+            tree_child_spec_.fill(-1);
+            std::copy_n(children, (size_t) rows * basalt::kernels::kSpecInferMaxChildren, tree_child_spec_.begin());
+        }
+        if (next_) next_->set_tree_children(children, rows);
+    }
+    /// Compact accepted tree path slots (`path[k] -> k` for `k = 1..L-1`, `path[k] >= k`) across GDN verify buffers,
+    /// QSA paged KV, QSA indexer raw keys, K-rope positions, PLE history snapshot, and optional DFlash 2 taps buffer,
+    /// and update `last_tokens_[0..L-1]` so `commit_defer(L)` commits the winning branch cleanly.
+    bool compact_tree_path(const int* path, int L, const int32_t* tokens_path, float* dflash_taps, int64_t tap_ld,
+                           std::string& err);
+    /// Whether the next solo window may run as a branching tree (set_tree): every kernel it reaches has a tree mode and
+    /// compact_tree_path moves every buffer a winning backup branch leaves at other rows.  So the whole model on this
+    /// card (one stage, no GDN key-head split, whose peer heads have none), no profile stamps, the host's PLE gather (the
+    /// device's reads the rows as a chain), each GDN layer's recurrence in dec_gdn_rec or the mid chain, and each QSA
+    /// layer's K/V whole in VRAM without a host copy (no streaming, no ring) as fp16, int8 or rotated q4_0 / nvfp4 (not
+    /// K8V4 or K8V5), attended by qsa_dec_attn (its chunks or verify_attn; not qsa_decode_attn_batch).
+    bool tree_supported() const {
+        if (next_ != nullptr || lb_ != 0 || prof_on_ || ple_dev_ != nullptr || gs_nk0_ != 0) return false;
+        if (g_ == nullptr || ss_ == nullptr || ss_->qsa_states == nullptr) return false;
+        const ModelGeometry& g = *g_;
+        if (basalt::kernels::dec_gdnf_mode() == 0 || !basalt::kernels::dec_gdn_rec_supported((int) g.n_embd)) return false;
+        basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();   // the window's shapes (verify's shapes_of)
+        s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim;
+        s.idx_n_head = g.idx_q_heads; s.idx_dim = g.idx_key_dim;
+        s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
+        for (int64_t qi = 0; qi < g.n_qsa_layers(); ++qi) {
+            const QsaState& st = ss_->qsa_states[qi];
+            if (st.kv_mode != 0 || st.host.present() || st.kv_hybrid || st.kv_k8v5) return false;
+            if (!basalt::kernels::qsa_dec_attn_supported(qsa_attn_pools(st), s)) return false;
+            // unrotated: the merge gates (gated_merge); rotated q4_0 / nvfp4: the fused prelude's chunks (fused_q4)
+            if (st.kv_rot && !(st.kv_q4 && basalt::kernels::qsa_dec_fused_supported(s))) return false;
+        }
+        return true;
+    }
+    int64_t qsa_topk_cap() const { return cap_; }
     /// Row `t` of the last window's head logits (n_vocab floats) to the host, every one exact. Valid after run().
     bool copy_logits(int t, float* host) const;
     /// Rows t0..t0+n of the last window's head: picks[t]'s log probability and the row's `top` likeliest tokens,
@@ -182,6 +240,7 @@ public:
     /// the log-sum-exp reads a little high: for an estimate, such as the draft rule's confidence of the target.
     bool row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool bounded = false);
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
+
     /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per
     /// request; greedy by default.  The sampling itself runs OUTSIDE the captured graph - its
     /// parameters would otherwise be baked forever - so this can change between requests freely.
@@ -412,8 +471,14 @@ public:
         if (df_taps_ev_ == nullptr) (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
     }
     /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage), else
-    /// null: the block drafter's commit of the window's rows may start there, beside the window's head.
-    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && dm_ == nullptr ? df_taps_ev_ : nullptr; }
+    /// null: the block drafter's commit of the window's rows may start there, beside the window's head.  The taps are
+    /// copied on the window's own stream whatever plans the MoE tail, so a device-planned tail (dm_) records it too
+    /// (--exp dflash_early_dm=0: not with that tail, the rule before).  One value for the process: a graph captured
+    /// with the event is never run without its hook's wait, nor the other way round.
+    cudaEvent_t df_taps_event() const {
+        static const bool early_dm = basalt::core::exp_flag("dflash_early_dm", 1) != 0;
+        return lb_ == 0 && next_ == nullptr && (dm_ == nullptr || early_dm) ? df_taps_ev_ : nullptr;
+    }
     /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once).
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     static uint64_t pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le);
@@ -493,6 +558,7 @@ private:
         int T = 0;
         int64_t pos0 = 0;
         bool do_ple = false, ple_early = false, sampled = false, biased = false, early_sample = false, probe = false;
+        bool children = false;   // the drawn rows test their nodes' children (m_tchild_)
         std::vector<uint32_t> ple_rows;
         int64_t k = 0;                      ///< the next ring to serve
         bool waiting = false;               ///< the wait for ring k has started
@@ -675,6 +741,12 @@ private:
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
+    int32_t* h_tree_ = nullptr;  int32_t* m_tree_ = nullptr;    // 32 int32: [0]=is_tree, [1]=pos0, [2..9]=parent, [10..17]=depth, [18..25]=mask
+    TreeSpec tree_spec_{};
+    bool tree_spec_on_ = false;
+    std::array<int32_t, 8 * basalt::kernels::kSpecInferMaxChildren> tree_child_spec_{};   // set_tree_children's rows
+    bool tree_child_on_ = false;
+    int32_t* h_tchild_ = nullptr; int32_t* m_tchild_ = nullptr;   // 8 * kSpecInferMaxChildren: the window's rows of them
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     // [n_keep, n_keep-1, pos_0 .. pos_{T-1}, the GDN layers' in-place words (GdnCommitLayers::in_place), epoch]
@@ -751,7 +823,7 @@ private:
 
     // device
     void* arena_ = nullptr;
-    int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
+    int32_t *tok_ = nullptr, *tree_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1

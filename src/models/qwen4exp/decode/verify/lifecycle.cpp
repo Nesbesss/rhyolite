@@ -112,8 +112,8 @@ Verifier::~Verifier() {
     if (skip_) cudaFree(skip_);
     if (slot_off_d_) cudaFree(slot_off_d_);
     if (arena_) cudaFree(arena_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
-                     h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
+    void* hosts[] = {h_tok_, h_tree_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
+                     h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_, h_tchild_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -132,6 +132,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     basalt::kernels::hc_fused_init();
     basalt::kernels::wait_abort_init();
     basalt::kernels::mid_chain_init();
+    basalt::kernels::sampler_reserve_stack();   // before any window: a stack resize inside one waits on the window
     wt_ = &wt;
     g_ = &g;
     ss_ = &ss;
@@ -191,6 +192,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
+              mapped(32 * 4, (void**) &h_tree_, (void**) &m_tree_) &&
               mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
               mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
@@ -198,6 +200,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
               mapped(T * 4 + 16, (void**) &h_q_, (void**) &m_q_) &&
+              mapped(8 * basalt::kernels::kSpecInferMaxChildren * 4, (void**) &h_tchild_, (void**) &m_tchild_) &&
               mapped(T * 4 + 16, (void**) &h_qp_, (void**) &m_qp_) &&
               mapped(T * kTopIds * 4 + 16, (void**) &h_top_, (void**) &m_top_) &&
               mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
@@ -236,7 +239,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 
     // ---- the device arena: the same sequence counted, then carved
     auto carve = [&](Bump& b) {
-        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * basalt::kernels::kStepCount);
+        tok_ = b.take<int32_t>(T); tree_ = b.take<int32_t>(32); step_ = b.take<int32_t>(T * basalt::kernels::kStepCount);
         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T + nG);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);

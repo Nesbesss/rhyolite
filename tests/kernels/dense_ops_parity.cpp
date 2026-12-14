@@ -261,6 +261,73 @@ int main() {
             }
         report("dyn_conv2", y, want, 1e-5);
     }
+    {   // dyn_conv2_add_norm_pack: bitwise dyn_conv2_add, then the norm (rms_norm_rows, norm_pack's sums) and its bf16 rows,
+        // at the Qwen4 DFlash 2 drafter's width (2048, groups of 16), a row past 512-thread multiples (2000) and 5120; a
+        // solo block (8 rows), the head's norm from row 1, two blocks as two segments
+        struct Case { int H, T, row0, segs; };
+        const Case cases[] = {{2048, 8, 0, 1}, {2048, 8, 1, 1}, {2048, 16, 0, 2}, {2000, 8, 1, 1}, {5120, 8, 0, 1}};
+        for (const Case& k : cases) {
+            const int G = 16, groups = k.H / G, LD = 4 * groups, NR = k.T - k.row0;
+            const size_t n = (size_t) k.T * k.H, nr = (size_t) NR * k.H;
+            auto x = randn(n), dyn = randn((size_t) k.T * LD, 0.3f), base = randn(2 * (size_t) k.H, 0.5f), res = randn(n);
+            auto w = randn((size_t) k.H, 0.2f);
+            for (auto& v : w) v += 1.0f;
+            basalt::kernels::WindowSegs segs;
+            segs.n = k.segs;
+            for (int i = 0; i <= k.segs; ++i) segs.row0[i] = i * (k.T / k.segs);
+            float *dx = up(x), *dd = up(dyn), *db = up(base), *dw = up(w), *d_ref = up(res), *d_out = up(res);
+            float *dxn_ref = nullptr, *dxn = nullptr;
+            uint16_t *dact_ref = nullptr, *dact = nullptr;
+            cudaMalloc(&dxn_ref, nr * 4);
+            cudaMalloc(&dxn, nr * 4);
+            cudaMalloc(&dact_ref, nr * 2);
+            cudaMalloc(&dact, nr * 2);
+            basalt::kernels::dyn_conv2_add(dx, dd + 2 * groups, LD, db, d_ref, k.T, k.H, G, S, &segs);
+            basalt::kernels::rms_norm_rows(d_ref + (size_t) k.row0 * k.H, dw, dxn_ref, NR, k.H, 1e-6f, S);
+            basalt::kernels::to_bf16(dxn_ref, dact_ref, (int64_t) nr, S);
+            const bool ran = basalt::kernels::dyn_conv2_add_norm_pack(dx, dd + 2 * groups, LD, db, d_out, k.T, k.H, G, dw,
+                                                                      1e-6f, k.row0, dact, dxn, S, &segs);
+            const auto o_ref = down(d_ref, n), o = down(d_out, n), xn_ref = down(dxn_ref, nr), xn = down(dxn, nr);
+            const auto a_ref = down(dact_ref, nr), a = down(dact, nr);
+            const bool same = ran && std::memcmp(o.data(), o_ref.data(), n * 4) == 0 &&
+                              std::memcmp(xn.data(), xn_ref.data(), nr * 4) == 0 &&
+                              std::memcmp(a.data(), a_ref.data(), nr * 2) == 0;
+            double worst = 0;   // (where it differs: by how much)
+            for (size_t i = 0; i < nr; ++i) worst = std::max(worst, (double) std::fabs(xn[i] - xn_ref[i]));
+            std::printf("dyn_conv2_add_norm    H=%d T=%d from row %d, %d seg: %s (normed rows' max abs diff %.3g)\n", k.H, k.T,
+                        k.row0, k.segs, same ? "bitwise" : "FAIL", worst);
+            if (!same) ++fails;
+            if (k.H == 2048 && k.T == 8 && k.row0 == 0) {   // the drafter's case: one launch against two
+                cudaEvent_t e0, e1;
+                cudaEventCreate(&e0);
+                cudaEventCreate(&e1);
+                constexpr int R = 2000;
+                for (int pass = 0; pass < 2; ++pass) {
+                    cudaEventRecord(e0, S);
+                    for (int i = 0; i < R; ++i) {
+                        if (pass == 0) {
+                            basalt::kernels::dyn_conv2_add(dx, dd + 2 * groups, LD, db, d_ref, k.T, k.H, G, S, &segs);
+                            basalt::kernels::rms_norm_rows(d_ref, dw, dxn_ref, NR, k.H, 1e-6f, S);   // (norm_pack's launch)
+                        } else {
+                            basalt::kernels::dyn_conv2_add_norm_pack(dx, dd + 2 * groups, LD, db, d_out, k.T, k.H, G, dw,
+                                                                     1e-6f, 0, dact, dxn, S, &segs);
+                        }
+                    }
+                    cudaEventRecord(e1, S);
+                    cudaEventSynchronize(e1);
+                    float ms = 0;
+                    cudaEventElapsedTime(&ms, e0, e1);
+                    std::printf("  bench H=2048 T=8 %s: %.2f us per call\n",
+                                pass ? "dyn_conv2_add_norm_pack" : "dyn_conv2_add + rms_norm_rows", 1e3 * ms / R);
+                }
+                cudaEventDestroy(e0);
+                cudaEventDestroy(e1);
+            }
+            for (void* p : {(void*) dx, (void*) dd, (void*) db, (void*) dw, (void*) d_ref, (void*) d_out, (void*) dxn_ref,
+                            (void*) dxn, (void*) dact_ref, (void*) dact})
+                cudaFree(p);
+        }
+    }
     {   // candidate_path against the same walk on the CPU
         const int V = 4096, R = 256, K = 64, P = 7;
         std::vector<uint16_t> pred((size_t) V * R), succ((size_t) V * R);

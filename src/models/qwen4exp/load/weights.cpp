@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "basalt/core/f4_rows.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include <cuda_runtime.h>
@@ -166,6 +167,21 @@ int weights(Context& context) {
             return 1;
         }
         basalt::log::info("basalt generate", "dense_i8: %.0f MiB of int8 projections", (double) bytes / 1048576.0);
+        if (const DenseI8::F4Plan& f4 = dense_i8.f4_plan(); f4.tensors > 0) {   // --exp dense_nvfp4
+            basalt::log::info("basalt generate",
+                              "dense_nvfp4: tier %d, %zu tensors as 4-bit rows (%s codebook, scale search +-%d, layers %d to "
+                              "%lld): %.0f MiB as int8 -> %.0f MiB, %.0f MiB more for the expert cache",
+                              f4.tier, f4.tensors, f4.cb == 0 ? "E2M1" : "IQ4_NL", f4.search, f4.skip_edges,
+                              (long long) (g.n_layers - 1 - f4.skip_edges), (double) f4.i8_bytes / 1048576.0,
+                              (double) f4.f4_bytes / 1048576.0, (double) (f4.i8_bytes - f4.f4_bytes) / 1048576.0);
+            // the conversions run on the loader's threads as the int8 rows are read: their time once every read landed
+            context.reads->after_reads([n = f4.tensors](std::string&) {
+                const basalt::core::F4RowStats st = basalt::core::f4row_stats();
+                basalt::log::info("basalt generate", "dense_nvfp4: %zu tensors (%.2f G values) converted in %.2f s of the "
+                                  "loader threads' time", n, (double) st.values * 1e-9, st.thread_seconds);
+                return true;
+            });
+        }
     }
 
     // The fused hyper-connection read needs the layout where R lags by one pending write; the per-stage measurement

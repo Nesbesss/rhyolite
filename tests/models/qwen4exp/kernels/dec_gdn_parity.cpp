@@ -649,6 +649,38 @@ bool parity_wide(cudaStream_t s, bool timing) {
     }
     std::printf("tree branches CPU max relative error %.9g\n", branch_error);
     ok = ok && std::isfinite(branch_error) && branch_error < 1e-3;
+    {   // and bit for bit the chain window over its path (its rows' inputs in path order): the conv (h) and the output
+        const auto tree_h = down(h1, (size_t) W * C);
+        float *pq = fbuf((size_t) W * C), *pz = fbuf((size_t) W * ZV), *px = fbuf((size_t) W * N);
+        float *h2 = fbuf((size_t) W * C), *g2 = fbuf((size_t) W * HV), *b2 = fbuf((size_t) W * HV), *y2 = fbuf((size_t) W * ZV);
+        float* const keep_qkv = d_qkv;
+        float* const keep_z = d_z;
+        float* const keep_x = rec_x;
+        int32_t* const keep_tree = tree_parent;
+        int bad = 0;
+        for (int t = 0; t < W; ++t) {
+            std::vector<int> path;
+            for (int u = t; u >= 0; u = parents[u]) path.push_back(u);
+            std::reverse(path.begin(), path.end());
+            for (size_t j = 0; j < path.size(); ++j) {
+                CK(cudaMemcpy(pq + j * C, keep_qkv + (size_t) path[j] * C, (size_t) C * 4, cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(pz + j * ZV, keep_z + (size_t) path[j] * ZV, (size_t) ZV * 4, cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(px + j * N, keep_x + (size_t) path[j] * N, (size_t) N * 4, cudaMemcpyDeviceToDevice));
+            }
+            d_qkv = pq; d_z = pz; rec_x = px; tree_parent = nullptr;
+            rec(L.state, 0, (int) path.size(), h2, g2, b2, y2);
+            CK(cudaStreamSynchronize(s));
+            d_qkv = keep_qkv; d_z = keep_z; rec_x = keep_x; tree_parent = keep_tree;
+            const size_t last = path.size() - 1;
+            const auto hl = down(h2 + last * C, (size_t) C), yl = down(y2 + last * ZV, (size_t) ZV);
+            bad += std::memcmp(hl.data(), tree_h.data() + (size_t) t * C, (size_t) C * 4) != 0 ||
+                   std::memcmp(yl.data(), tree_y.data() + (size_t) t * ZV, (size_t) ZV * 4) != 0;
+        }
+        std::printf("tree branches versus chain windows over their paths: %s (%d of %d rows differ)\n",
+                    bad ? "DIFF" : "bitwise", bad, W);
+        ok = ok && bad == 0;
+        for (float* p : {pq, pz, px, h2, g2, b2, y2}) CK(cudaFree(p));
+    }
     // Zero-padding the gate projections preserves the inputs while exercising the dense model's wider kernel.
     constexpr int DenseH = 5120;
     std::vector<uint16_t> wide_wa((size_t) HV * DenseH), wide_wb(wide_wa.size());

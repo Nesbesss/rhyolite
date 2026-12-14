@@ -66,6 +66,9 @@ __device__ __forceinline__ float conv_silu(const float (&hist)[3], const float (
     return sum / (1.0f + __expf(-sum));
 }
 
+// conv_silu over node t's path (its three nearest ancestors, then the history): the window a chain gives the token at
+// its depth.  The sum is spelled as the contraction conv_silu compiles to (attn_chain_kernel.cuh's conv_silu_x:
+// fma(v0, w0, v1*w1), then + v2*w2, + x*w3), so the ancestors' selects cannot change how it contracts.
 template<int MAXT>
 __device__ __forceinline__ float conv_silu_tree(const float (&hist)[3], const float (&w)[4], const float (&xv)[MAXT],
                                                 int t, const int32_t* par) {
@@ -75,7 +78,7 @@ __device__ __forceinline__ float conv_silu_tree(const float (&hist)[3], const fl
     const float v2 = p1 >= 0 ? xv[p1] : hist[2];
     const float v1 = p2 >= 0 ? xv[p2] : (p1 >= 0 ? hist[2] : hist[1]);
     const float v0 = p3 >= 0 ? xv[p3] : (p2 >= 0 ? hist[2] : (p1 >= 0 ? hist[1] : hist[0]));
-    float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xv[t] * w[3];
+    const float sum = fmaf(xv[t], w[3], fmaf(v2, w[2], fmaf(v0, w[0], v1 * w[1])));
     return sum / (1.0f + __expf(-sum));
 }
 
@@ -300,12 +303,14 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 
     // ---- conv + SiLU of the head's q and k channels (L2-normalized) and of the block's v columns
     float yq[MAXT], yk[MAXT];
-    const bool is_tree = a.tree_parent != nullptr;
+    const int32_t* tpar = a.tree_parent != nullptr ? a.tree_parent
+                        : (a.tree_meta != nullptr && a.tree_meta[0] != 0 ? (a.tree_meta + 2) : nullptr);
+    const bool is_tree = tpar != nullptr;
 #pragma unroll
     for (int t = 0; t < MAXT; ++t) {
         if (t >= T) break;
-        yq[t] = is_tree ? conv_silu_tree<MAXT>(hq, wq, xq, t, a.tree_parent) : conv_silu<MAXT>(hq, wq, xq, t);
-        yk[t] = is_tree ? conv_silu_tree<MAXT>(hk, wk, xk, t, a.tree_parent) : conv_silu<MAXT>(hk, wk, xk, t);
+        yq[t] = is_tree ? conv_silu_tree<MAXT>(hq, wq, xq, t, tpar) : conv_silu<MAXT>(hq, wq, xq, t);
+        yk[t] = is_tree ? conv_silu_tree<MAXT>(hk, wk, xk, t, tpar) : conv_silu<MAXT>(hk, wk, xk, t);
         float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
         for (int o = 16; o > 0; o >>= 1) {
             sq += __shfl_xor_sync(0xffffffffu, sq, o);
@@ -313,7 +318,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         }
         if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
         if (rg == 1) {
-            const float yv = is_tree ? conv_silu_tree<MAXT>(hv, wv, xv, t, a.tree_parent) : conv_silu<MAXT>(hv, wv, xv, t);
+            const float yv = is_tree ? conv_silu_tree<MAXT>(hv, wv, xv, t, tpar) : conv_silu<MAXT>(hv, wv, xv, t);
             sm.v[t][lane] = yv;
             a.h[(size_t) t * C + cv] = yv;
         }
@@ -342,51 +347,46 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     rec_sync<SUB>();
     stamp(a, 5);
 
-    // ---- the recurrence: gdn_step_norm_multi_kernel's sums (or exact factorized tree recurrence)
+    // ---- the recurrence: gdn_step_norm_multi_kernel's sums (bitwise identical sequential replay for trees)
     [[maybe_unused]] float wsum_t = 0.0f;   // lane t of warp 0: this rank's sum of squares of token t
     if (is_tree) {
-        auto dot128 = [&](const float* x, const float* y) {
-            float acc = 0.0f;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) acc = fmaf(x[lane + 32 * k], y[lane + 32 * k], acc);
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-            return acc;
-        };
+        int cur_state = -1;
         for (int t = 0; t < T; ++t) {
-            float kv = 0.0f, o = 0.0f;
+            const int par = tpar[t];
+            if (par != cur_state) {
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+                int anc[MAXT];
+                int na = 0;
+                for (int u = par; u >= 0 && na < MAXT; u = tpar[u]) anc[na++] = u;
+                for (int k = na - 1; k >= 0; --k) {
+                    const int u = anc[k];
+                    const float gu = __expf(sm.g[u]);
+                    const float du = sm.v[u][lane];
+#pragma unroll
+                    for (int r = 0; r < RPG; ++r) s[r] = fmaf(gu, s[r], sm.kn[u][rg * RPG + r] * du);
+                }
+            }
+            const float g = __expf(sm.g[t]);
+            float kv = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sm.kn[t][rg * RPG + r], kv);
+            sm.red_kv[rg][lane] = kv;
+            rec_sync<SUB>();
+            const float kv_col = sm.red_kv[0][lane] + sm.red_kv[1][lane] + sm.red_kv[2][lane] + sm.red_kv[3][lane];
+            const float delta = (sm.v[t][lane] - g * kv_col) * sm.b[t];
+            float o = 0.0f;
 #pragma unroll
             for (int r = 0; r < RPG; ++r) {
-                kv = fmaf(s[r], sm.kn[t][rg * RPG + r], kv);
+                s[r] = fmaf(g, s[r], sm.kn[t][rg * RPG + r] * delta);
                 o = fmaf(s[r], sm.qn[t][rg * RPG + r], o);
             }
-            sm.red_kv[rg][lane] = kv;
             sm.red_o[rg][lane] = o;
             rec_sync<SUB>();
             if (rg == 0) {
-                const int p = a.tree_parent[t];
-                const float gp = p >= 0 ? sm.part[0][p][0] : 0.0f;
-                const float gt = gp + sm.g[t];
-                // The L2 partials are dead here; each consumed value row becomes its update delta.
-                if (lane == 0) sm.part[0][t][0] = gt;
-                const float exp_g = __expf(sm.g[t]);
-                const float exp_gp = p >= 0 ? __expf(gp) : 1.0f;
-                const float kv_base = sm.red_kv[0][lane] + sm.red_kv[1][lane] + sm.red_kv[2][lane] + sm.red_kv[3][lane];
-                const float o_base = sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane];
-                float kv_col = exp_gp * kv_base;
-                float o_col = exp_gp * o_base;
-                for (int u = p; u >= 0; u = a.tree_parent[u]) {
-                    const float dec = __expf(gp - sm.part[0][u][0]);
-                    const float kk = dot128(sm.kn[u], sm.kn[t]);
-                    const float kq = dot128(sm.kn[u], sm.qn[t]);
-                    const float du = dec * sm.v[u][lane];
-                    kv_col = fmaf(kk, du, kv_col);
-                    o_col = fmaf(kq, du, o_col);
-                }
-                const float dt_val = (sm.v[t][lane] - exp_g * kv_col) * sm.b[t];
-                sm.v[t][lane] = dt_val;
-                o_col = fmaf(dot128(sm.kn[t], sm.qn[t]), dt_val, exp_g * o_col);
-                const float oc = o_col * rsqrtf((float) S);
+                sm.v[t][lane] = delta;
+                const float oc = (sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane]) *
+                                 rsqrtf((float) S);
                 if constexpr (SPLIT) {
                     a.o[(size_t) t * value_dim + head * S + col] = oc;
                 } else {
@@ -395,8 +395,8 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                     if (lane == t) wsum_t = sq_part;
                 }
             }
-            // All warps reuse red_kv/red_o for the next node; wait for warp zero's reads.
             rec_sync<SUB>();
+            cur_state = t;
         }
     } else {
     for (int t = 0; t < T; ++t) {
@@ -582,20 +582,21 @@ __global__ void __launch_bounds__(S) seg_conv_kernel(const DecRecArgs a0, const 
     const float* hist = a.state + (size_t) S * a.h_v * S;
     const bool is_tree = a.tree_parent != nullptr;
     const auto conv = [&](const float (&h)[3], const float (&w)[4], const float* xs, int t) {   // conv_silu(_tree)'s sums
-        float v0, v1, v2;
-        if (is_tree) {
+        float sum;
+        if (is_tree) {   // conv_silu_tree's explicit contraction
             const int p1 = a.tree_parent[t];
             const int p2 = p1 >= 0 ? a.tree_parent[p1] : -1;
             const int p3 = p2 >= 0 ? a.tree_parent[p2] : -1;
-            v2 = p1 >= 0 ? xs[p1 * S] : h[2];
-            v1 = p2 >= 0 ? xs[p2 * S] : (p1 >= 0 ? h[2] : h[1]);
-            v0 = p3 >= 0 ? xs[p3 * S] : (p2 >= 0 ? h[2] : (p1 >= 0 ? h[1] : h[0]));
+            const float v2 = p1 >= 0 ? xs[p1 * S] : h[2];
+            const float v1 = p2 >= 0 ? xs[p2 * S] : (p1 >= 0 ? h[2] : h[1]);
+            const float v0 = p3 >= 0 ? xs[p3 * S] : (p2 >= 0 ? h[2] : (p1 >= 0 ? h[1] : h[0]));
+            sum = fmaf(xs[t * S], w[3], fmaf(v2, w[2], fmaf(v0, w[0], v1 * w[1])));
         } else {
-            v0 = t < 3 ? h[t] : xs[(t - 3) * S];
-            v1 = t + 1 < 3 ? h[t + 1] : xs[(t - 2) * S];
-            v2 = t + 2 < 3 ? h[t + 2] : xs[(t - 1) * S];
+            const float v0 = t < 3 ? h[t] : xs[(t - 3) * S];
+            const float v1 = t + 1 < 3 ? h[t + 1] : xs[(t - 2) * S];
+            const float v2 = t + 2 < 3 ? h[t + 2] : xs[(t - 1) * S];
+            sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xs[t * S] * w[3];
         }
-        float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xs[t * S] * w[3];
         return sum / (1.0f + __expf(-sum));
     };
     if ((int) blockIdx.x < a.h_k) {   // key head qh's q and k channels

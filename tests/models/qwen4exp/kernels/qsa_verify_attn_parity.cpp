@@ -2,7 +2,10 @@
 // head, Qwen4-35B-A3B's shape): every row of a window, solo (qsa_dec_attn) or segmented (qsa_dec_attn_seg), is bit for bit
 // that row run alone (one-row call), for whole-prefix and sparse selections, masked pages and mixed segment lengths; and the
 // rows stay close to qsa_decode_attn_batch + native_qsa_gate_apply (FP32).  Then a cold microbench line per window shape.
+// Last, a branching tree window's rows (the verifier's tree record) are bit for bit the chain rows of their depths over
+// their paths, on INT8 (verify_attn), FP16 and Q4_0 pools (the chunk kernel), and an is_tree 0 record changes nothing.
 //   qsa_verify_attn_parity [iters]
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
@@ -221,6 +224,164 @@ int main(int argc, char** argv) {
             std::printf("    %.1f us a call (cold)\n", 1e3 * tot / iters);
             cudaEventDestroy(e0);
             cudaEventDestroy(e1);
+        }
+    }
+
+    // ---- branching trees (Verifier::set_tree): node t's K/V sit in cell pos0 + t and row t attends over its own path
+    // (the tree record).  Row t must be, bit for bit, the chain row of its depth - a one-row whole-prefix call over pools
+    // whose cells pos0 .. pos0 + depth hold its path's nodes - on INT8 pools (verify_attn) and FP16 / Q4_0 ones (the chunk
+    // kernel and its merge).  And a chain window that carries the record with is_tree 0 (as every solo window does) is
+    // bit for bit the window without it.
+    {
+        constexpr int TT = 8;
+        const auto tb0 = down(hs[0].page_table, PAGES);
+        auto row_of = [&](int cell, int h) { return ((size_t) tb0[cell / P] * NKV + h) * P + cell % P; };
+        struct Plane { unsigned char *a, *b; size_t bytes; };   // a pool buffer, its chain layout's copy, bytes a row
+        struct Fmt { const char* label; std::vector<Plane> planes; k::QsaAttnPools pa, pb; };
+        auto twin = [&](void* a, size_t bytes) { return Plane{(unsigned char*) a, dalloc<unsigned char>(ROWS * bytes), bytes}; };
+        std::vector<Fmt> fmts;
+        {
+            Fmt f{"int8", {}, pools[0], pools[0]};
+            f.planes = {twin(hs[0].k_q, HD), twin(hs[0].v_q, HD), twin(hs[0].k_scale, HD / 64 * 2),
+                        twin(hs[0].v_scale, HD / 64 * 2)};
+            f.pb.k_q = (const int8_t*) f.planes[0].b; f.pb.v_q = (const int8_t*) f.planes[1].b;
+            f.pb.k_scale = (const uint16_t*) f.planes[2].b; f.pb.v_scale = (const uint16_t*) f.planes[3].b;
+            fmts.push_back(f);
+        }
+        {
+            Fmt f{"fp16", {}, {}, {}};
+            std::vector<uint16_t> h(ROWS * HD);
+            for (int w = 0; w < 2; ++w) {
+                for (auto& v : h) v = f16(nd(rng) * 0.7f);
+                uint16_t* d = dalloc<uint16_t>(ROWS * HD);
+                up(d, h);
+                f.planes.push_back(twin(d, (size_t) HD * 2));
+            }
+            f.pa.k_pool = (const uint16_t*) f.planes[0].a; f.pa.v_pool = (const uint16_t*) f.planes[1].a;
+            f.pb.k_pool = (const uint16_t*) f.planes[0].b; f.pb.v_pool = (const uint16_t*) f.planes[1].b;
+            f.pa.page_table = f.pb.page_table = hs[0].page_table;
+            fmts.push_back(f);
+        }
+        {
+            Fmt f{"q4_0", {}, {}, {}};
+            std::vector<k::block_q4_0> h(ROWS * (HD / k::QK4_0));
+            for (int w = 0; w < 2; ++w) {
+                for (auto& b : h) {
+                    b.d = f16((rng() & 1 ? 1.0f : -1.0f) * ud(rng));
+                    for (auto& code : b.qs) code = (uint8_t) rng();
+                }
+                k::block_q4_0* d = dalloc<k::block_q4_0>(h.size());
+                up(d, h);
+                f.planes.push_back(twin(d, (HD / k::QK4_0) * sizeof(k::block_q4_0)));
+            }
+            f.pa.k_q4 = f.planes[0].a; f.pa.v_q4 = f.planes[1].a;
+            f.pb.k_q4 = f.planes[0].b; f.pb.v_q4 = f.planes[1].b;
+            f.pa.page_table = f.pb.page_table = hs[0].page_table;
+            fmts.push_back(f);
+        }
+        struct Tree { const char* label; int parent[TT]; };
+        const Tree trees[] = {
+            {"branching", {-1, 0, 1, 0, 2, 3, 1, 4}},
+            {"star", {-1, 0, 0, 0, 0, 0, 0, 0}},
+            {"two chains", {-1, 0, 0, 1, 2, 3, 4, 5}},
+        };
+        // the second window's rows end on both sides of cell 1920 (a span, tile and chunk edge); the third's last row
+        // reaches the selection's width (2051), a masked page in its prefix
+        const int pos0s[] = {1500, 1916, 2043};
+        for (const int pos0 : pos0s)
+            for (int c = pos0; c < pos0 + TT; ++c)
+                if (tb0[c / P] < 0) { std::fprintf(stderr, "tree: window cell %d sits in a masked page\n", c); return 2; }
+        int32_t* meta = dalloc<int32_t>(32);
+        int32_t* lsteps = dalloc<int32_t>((size_t) k::kStepCount);
+        int32_t* lids = dalloc<int32_t>((size_t) cap);
+        {
+            std::vector<int32_t> h((size_t) TT * cap);
+            for (int t = 0; t < TT; ++t) std::iota(h.begin() + (size_t) t * cap, h.begin() + (size_t) (t + 1) * cap, 0);
+            up(ids, h);
+            h.resize((size_t) cap);
+            up(lids, h);
+        }
+        const size_t n = (size_t) TT * NH * HD;
+        auto rows_bad = [&] {   // rows whose output, gated output or q8_1 blocks differ between the two calls
+            const auto a0 = down(attn[0], n), a1 = down(attn[1], n), g0 = down(gat[0], n), g1 = down(gat[1], n);
+            const auto x0 = down(xq[0], (size_t) TT * Q8ROW), x1 = down(xq[1], (size_t) TT * Q8ROW);
+            int bad = 0;
+            for (int t = 0; t < TT; ++t) {
+                const size_t o = (size_t) t * NH * HD;
+                bad += std::memcmp(&a0[o], &a1[o], (size_t) NH * HD * sizeof(float)) != 0 ||
+                       std::memcmp(&g0[o], &g1[o], (size_t) NH * HD * sizeof(float)) != 0 ||
+                       std::memcmp(&x0[(size_t) t * Q8ROW], &x1[(size_t) t * Q8ROW], Q8ROW) != 0;
+            }
+            for (float v : g1) bad += std::isfinite(v) ? 0 : TT;
+            return bad;
+        };
+        for (const Fmt& f : fmts) {
+            for (const Tree& tr : trees) {
+                for (const int pos0 : pos0s) {
+                    int depth[TT];
+                    uint32_t mask[TT];
+                    std::vector<int32_t> hm(32, 0), st((size_t) TT * k::kStepCount), ls(k::kStepCount);
+                    hm[0] = 1;
+                    hm[1] = pos0;
+                    int off_chain = 0;
+                    for (int t = 0; t < TT; ++t) {
+                        const int p = tr.parent[t];
+                        depth[t] = p < 0 ? 0 : depth[p] + 1;
+                        mask[t] = (p < 0 ? 0u : mask[p]) | (1u << t);
+                        hm[2 + t] = p;
+                        hm[10 + t] = depth[t];
+                        hm[18 + t] = (int32_t) mask[t];
+                        off_chain += depth[t] != t;
+                        k::qsa_step_fill(st.data() + (size_t) t * k::kStepCount, pos0 + t, s);   // as stage_inputs
+                    }
+                    up(meta, hm);
+                    up(steps, st);
+                    {
+                        std::vector<float> h(n), g(2 * n);
+                        for (auto& v : h) v = nd(rng) * 1.5f;
+                        for (auto& v : g) v = nd(rng);
+                        up(q, h);
+                        up(qfull, g);
+                    }
+                    // the chain rows: row t over the chain copy with its path at cells pos0 .. pos0 + depth[t]
+                    for (const Plane& pl : f.planes)
+                        ck(cudaMemcpy(pl.b, pl.a, ROWS * pl.bytes, cudaMemcpyDeviceToDevice), "chain copy");
+                    for (int t = 0; t < TT; ++t) {
+                        for (int j = depth[t], u = t; j >= 0; --j, u = tr.parent[u])
+                            for (const Plane& pl : f.planes)
+                                for (int h = 0; h < NKV; ++h)
+                                    ck(cudaMemcpy(pl.b + row_of(pos0 + j, h) * pl.bytes, pl.a + row_of(pos0 + u, h) * pl.bytes,
+                                                  pl.bytes, cudaMemcpyDeviceToDevice), "path cell");
+                        k::qsa_step_fill(ls.data(), pos0 + depth[t], s);
+                        up(lsteps, ls);
+                        k::qsa_dec_attn(q + (size_t) t * NH * HD, f.pb, lids, lsteps, cap, s, scr + sf * t,
+                                        attn[0] + (size_t) t * NH * HD, 1, cs, qfull + (size_t) t * NH * 2 * HD,
+                                        gat[0] + (size_t) t * NH * HD, xq[0] + (size_t) t * Q8ROW);
+                        ck(cudaStreamSynchronize(cs), "chain row");
+                    }
+                    // the tree window over the tree's own layout
+                    k::qsa_dec_attn(q, f.pa, ids, steps, cap, s, scr, attn[1], TT, cs, qfull, gat[1], xq[1], nullptr, meta);
+                    ck(cudaStreamSynchronize(cs), "tree window");
+                    const int bad = rows_bad();
+                    if (bad) ++g_fail;
+                    std::printf("tree %-4s %-10s pos0 %4d: %d off-chain rows, %s  %s\n", f.label, tr.label, pos0, off_chain,
+                                bad ? "MISMATCH vs chain rows" : "rows bitwise", bad ? "FAIL" : "ok");
+                }
+            }
+            // a chain window (rows at pos0 .. pos0 + 7, whole prefixes) with the record off, and without one
+            std::vector<int32_t> hm(32, 0), st((size_t) TT * k::kStepCount);
+            hm[1] = pos0s[1];
+            for (int t = 0; t < TT; ++t) k::qsa_step_fill(st.data() + (size_t) t * k::kStepCount, pos0s[1] + t, s);
+            up(meta, hm);
+            up(steps, st);
+            k::qsa_dec_attn(q, f.pa, ids, steps, cap, s, scr, attn[0], TT, cs, qfull, gat[0], xq[0]);
+            ck(cudaStreamSynchronize(cs), "chain window");
+            k::qsa_dec_attn(q, f.pa, ids, steps, cap, s, scr, attn[1], TT, cs, qfull, gat[1], xq[1], nullptr, meta);
+            ck(cudaStreamSynchronize(cs), "chain window, is_tree 0");
+            const int bad = rows_bad();
+            if (bad) ++g_fail;
+            std::printf("tree %-4s is_tree 0 record, chain window: %s  %s\n", f.label,
+                        bad ? "MISMATCH vs no record" : "rows bitwise", bad ? "FAIL" : "ok");
         }
     }
     std::printf("%s\n", g_fail ? "qsa_verify_attn_parity: FAIL" : "qsa_verify_attn_parity: OK");

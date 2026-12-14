@@ -1,6 +1,7 @@
 // src/core/loader.cpp - see loader.hpp.
 #include "basalt/core/loader.hpp"
 
+#include "basalt/core/f4_rows.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
@@ -79,8 +80,20 @@ void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
             }
             break;
         }
+        case Conv::I8ToF4E2M1:
+        case Conv::I8ToF4NL: {   // the start's search radius; what it costs goes to the start's report
+            const auto t0 = std::chrono::steady_clock::now();
+            i8_to_f4row(conv == Conv::I8ToF4NL, (const int8_t*) src, out, (size_t) n, f4row_search());
+            const auto dt = std::chrono::steady_clock::now() - t0;
+            f4row_note(n, (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count());
+            break;
+        }
     }
 }
+
+// a converted range is read in pieces of kChunk / 4 (run): each piece of an int8 range is whole super-blocks, so its
+// output lands at in / 256 * 144 of the item's
+static_assert(Loader::kChunk / 4 % kF4RowSbValues == 0, "a converted piece is whole F4 super-blocks");
 
 uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, for a block format)
     switch (c) {
@@ -90,6 +103,8 @@ uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, f
         case Conv::Bf16ToF32: return 2;
         case Conv::Bf16ToQ8_0:
         case Conv::Bf16ToQ4_0: return 64;
+        case Conv::I8ToF4E2M1:
+        case Conv::I8ToF4NL: return kF4RowSbValues;
         default: return 1;
     }
 }
@@ -104,6 +119,8 @@ uint64_t conv_out_bytes(Conv conv, uint64_t in) {
         case Conv::Bf16ToF32: return in * 2;
         case Conv::Bf16ToQ8_0: return in / 64 * 34;
         case Conv::Bf16ToQ4_0: return in / 64 * 18;
+        case Conv::I8ToF4E2M1:
+        case Conv::I8ToF4NL: return f4row_bytes(in);
         default: return in;
     }
 }

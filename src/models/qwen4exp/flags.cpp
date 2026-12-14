@@ -10,6 +10,7 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
+#include "models/qwen4exp/load/dense_i8.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -161,11 +162,19 @@ std::optional<int> finish_flags(Options& o) {
     exp.try_emplace("dflash_temp_scale", 0.45);
     exp.try_emplace("cum_scale", 0.30);
     o.lossy.push_back({"sampler-502", "502 sampling changes draft acceptance and can amplify repetition"});
+    if (basalt::core::exp_flag("block_verify", 0) != 0)   // (sampler.cu: block_verify_ok)
+        basalt::log::warn("basalt", "--exp block_verify: the 502 law is not block-verified; its windows stay token by token");
 #elif defined(RHYOLITE_SAMPLER_PROTECTED)
     auto& exp = basalt::core::diagnostics().exp;
     exp.try_emplace("dflash_temp_scale", 0.45);
     exp.try_emplace("cum_scale", 0.35);
-    o.lossy.push_back({"sampler-protected", "protected sampling changes token probabilities on eligible draft rows"});
+    // --exp protected_any_temp (default 1): the Protected law at any temperature > 0, top_p in (0, 1] and top_k <= 20
+    // (sampler.hpp: protected_params_ok); 0 restores its old gate (temperature 1, top_k 20, top_p 0.95) for A/B
+    exp.try_emplace("protected_any_temp", 1.0);
+    o.lossy.push_back({"sampler-protected", basalt::core::exp_flag("protected_any_temp", 1.0) != 0
+                                                ? "protected sampling changes token probabilities on eligible draft rows "
+                                                  "(any temperature / top_p / top_k <= 20)"
+                                                : "protected sampling changes token probabilities on eligible draft rows"});
     o.draft_guard = [](const int32_t* ids, std::size_t total, int64_t produced, int32_t anchor) {
         static const auto limit = (int64_t) basalt::core::exp_flag("relax_limit", 0.);
         return draft_guard::name(draft_guard::classify(ids, total, produced, limit, anchor));
@@ -187,6 +196,17 @@ std::optional<int> finish_flags(Options& o) {
     if (o.relaxed_drafting > 0.0f) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});
+    }
+    // --exp dense_nvfp4: the int8 dense projections of a tier in a 4-bit form made at load (load/dense_i8.hpp)
+    DenseI8::F4Flags f4;
+    if (const std::string bad = DenseI8::f4_flags(f4); !bad.empty()) {
+        basalt::log::error("basalt", "%s", bad.c_str());
+        return 2;
+    }
+    if (f4.tier > 0) {
+        std::snprintf(effect, sizeof effect, "--exp dense_nvfp4=%d rounds tier %d's dense projections to 4 bits (%s)", f4.tier,
+                      f4.tier, f4.cb == 0 ? "E2M1" : "IQ4_NL");
+        o.lossy.push_back({"--exp dense_nvfp4", effect});
     }
     return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
 }

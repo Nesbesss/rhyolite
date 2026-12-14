@@ -69,6 +69,7 @@ bool Verifier::WindowRecorder::inputs() {
     {   // the window's rows of each section only (the position sections are MT rows apart)
         MappedSegs sg;
         sg.add(v_.tok_, v_.m_tok_, T);
+        sg.add(v_.tree_, v_.m_tree_, 32);
         sg.add(v_.step_, v_.m_step_, (int64_t) T * kStepCount);
         sg.add(v_.pos_, v_.m_pos_, (int64_t) T * NH);
         sg.add(v_.pos_ + MT * NH, v_.m_pos_ + MT * NH, (int64_t) T * NKV);

@@ -127,6 +127,15 @@ void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float
 /// dyn_conv2's rows as bf16 rows [T][H] in `out` (bitwise dyn_conv2 then wgemm::pack).
 void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
                     int group, void* stream, const WindowSegs* segs = nullptr);
+/// dyn_conv2_add, then the RMS norm (weights w, eps) of rows norm_row0 .. T - 1 of the sums packed as bf16 rows into
+/// `act` and, with `xn`, kept as fp32 rows: row t lands in row t - norm_row0 of both.  One launch, a block a row, bitwise
+/// dyn_conv2_add then wgemm::norm_pack(out + norm_row0 * H, w, eps, H, T - norm_row0, act, xn) (that pack's 512 threads
+/// and its sums' order).  A block drafter's sublayer end and the next norm (the next layer's, or the head's).  False,
+/// nothing launched, for a row wider than dyn_conv2_add_norm_pack_max_h() (the caller runs the two kernels).
+bool dyn_conv2_add_norm_pack(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T,
+                             int64_t H, int group, const float* w, float eps, int norm_row0, void* act, float* xn,
+                             void* stream, const WindowSegs* segs = nullptr);
+int64_t dyn_conv2_add_norm_pack_max_h();
 /// Dynamic per-draft sampling parameters read from device memory inside a captured CUDA graph.
 struct CandidateDrawDyn {
     float temperature = 0.0f;
@@ -184,6 +193,47 @@ struct DraftTree {
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
                     const float* u_scale = nullptr, const float* c_scale = nullptr);
+
+/// candidate_tree16's calibration, read on the device as the kernel runs, so a captured draft graph takes a new one
+/// without a recapture (the caller rewrites the device copy between drafts).  acc[m][b]: the chance that a node's first
+/// child is kept, by the bin b (tree_cal_bin) of the node's top-1 share among its candidates; m 0 a greedy draft's, 1 a
+/// drawn (sampled) one's.  alpha: the window's cost of one more row over its cost of one row (c1 / c0), the growth rule's
+/// price of a node in tree_th's place.  on 0: the kernel's built-in table and tree_th.
+constexpr int kTreeCalBins = 8;
+struct TreeCal {
+    float acc[2][kTreeCalBins] = {};
+    float alpha = 0.0f;
+    int32_t on = 0;
+};
+static_assert(sizeof(TreeCal) % 4 == 0, "TreeCal is copied as int32 words");
+/// The bins of the built-in table: top-1 shares below 0.30, 0.50, 0.70, 0.80, 0.90, 0.95, 0.99, then the rest.
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline int tree_cal_bin(float p) {
+    return p < 0.30f ? 0 : p < 0.50f ? 1 : p < 0.70f ? 2 : p < 0.80f ? 3
+         : p < 0.90f ? 4 : p < 0.95f ? 5 : p < 0.99f ? 6 : 7;
+}
+
+/// Fast 1-warp best-first DraftTree (<= 8 nodes, top == 16) built on top of candidate_pairs_kernel's [n][16][16]
+/// transition table (supports hot VRAM codebook cache and exact Hybrid SpecInfer per-node Q proposals in `draw`).
+/// A sampled draft's node has one drawn child (primary_tok) and backups picked by score, weighed by `backup_w`.
+/// With `tree_children` (device [8][kSpecInferMaxChildren], sampler.hpp) and max_children > 1 every child of a sampled
+/// draft's node is drawn instead (SpecInfer's Algorithm 1): child m from the node's proposal without the m tokens
+/// before it, up to max_children of them, `child_w` the weight of the drafter's estimate of a later child's chance.
+/// tree_children[u] lists node u's draws in order, -1 after them (all -1 for a node without a tree child, and for a
+/// greedy draft): the last listed one may have no tree node, and the sampler tests it all the same
+/// (SamplerParams::tree_children).  The node's row of draw.q_ids / q_p is its whole proposal, as for one child.
+/// `cal` (device, may be null): the calibration the growth rule reads in place of the built-in table and tree_th when
+/// its `on` is set (a tie between candidates in one bin then goes to the likelier).  `best_p` (device [8], may be null):
+/// each node's top-1 share (-1 for a node not expanded), what a host learns cal.acc from once the tree is verified.
+void candidate_tree16(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
+                      const uint16_t* succ, int rank, const int32_t* anchor, int n, int max_nodes,
+                      float tree_th, float backup_w, const CandidateDraw& draw, DraftTree* out,
+                      int32_t* primary_tok, int32_t* ids, float* conf, void* stream, float* pairs,
+                      const uint16_t* hot_pred = nullptr, const uint16_t* hot_succ = nullptr,
+                      const int32_t* hot_idx = nullptr, int32_t* tree_children = nullptr, int max_children = 0,
+                      float child_w = 0.0f, const TreeCal* cal = nullptr, float* best_p = nullptr);
 
 /// Compact accepted tree path rows (`path[k] -> k` for `k = 1..L-1`, `path[k] >= k`) in `dacc` and all GDN `rec_*` buffers
 /// in a single kernel launch.

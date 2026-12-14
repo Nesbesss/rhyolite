@@ -28,6 +28,14 @@ void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes
 
 /// Same contract as `run`, over an i8 bit-plane head (i8_vhead.hpp: contiguous hi6 plane [n_vocab][1536] and low plane
 /// [n_vocab][512]).  When `low == nullptr` (hi6-only draft mode), reads only bits 2..7 (-25% bytes).
+///
+/// The hi6-only mode screens with four bits unless --exp dflash_head_s4=0: the producers read a row's upper nibbles
+/// alone (the first 1024 of its 1536 hi6 bytes) and rank by that score, and a column's 256 best rows by it are read
+/// again whole and scored with six bits, the 16 best of those written. A row the six-bit producers would write is
+/// written with the same score bits; the 16 rows are theirs whenever each is among the screen's 32 of its 128-row
+/// block, the keep of its merge group (128 of 4096 rows up to 65536 rows) and the column's 256. No bound holds that:
+/// it rests on the two skipped bits moving a score by a small fraction of the scores' spread. The draft's rows are
+/// candidates the target verifies, so a differing 16th row changes no output. `scratch_bytes` covers both.
 void run_i8p(const uint16_t* x, int columns, int block, int per, const uint8_t* hi6, const uint8_t* low,
              const float* row_scales, const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch,
              void* stream);

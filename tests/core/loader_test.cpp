@@ -4,6 +4,7 @@
 // before those that land in RAM (the start's bar says which), and a failure or a cancel reported.  The host cases need no GPU.
 #include "basalt/core/loader.hpp"
 
+#include "basalt/core/f4_rows.hpp"
 #include "basalt/core/load_progress.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
@@ -302,6 +303,56 @@ void bf16_blocks(Conv conv) {
         check(!loader.run(plan, err), q8 ? "a q8_0 range of partial blocks is refused" : "a q4_0 range of partial blocks is refused");
     }
     std::filesystem::remove(path);
+}
+
+// int8 rows -> the 4-bit row-scaled super-blocks (f4_rows.hpp) over several of a conversion's 4 MiB pieces, from an
+// unaligned file offset, to host and to device memory: the bytes of one conversion of the whole range
+void i8_f4rows(const TestFile& f, Conv conv) {
+    const bool nl = conv == Conv::I8ToF4NL;
+    const uint64_t off = 4098, n = (9ull << 20) + 512;   // whole super-blocks; two 4 MiB pieces and a tail
+    std::vector<uint8_t> want(f4row_bytes(n));
+    i8_to_f4row(nl, (const int8_t*) f.bytes.data() + off, want.data(), (size_t) n, f4row_search());
+    check(conv_out_bytes(conv, n) == want.size(), nl ? "f4 nl output bytes" : "f4 e2m1 output bytes");
+    for (const bool to_dev : {false, true}) {
+        if (to_dev && !has_device()) continue;
+        std::vector<uint8_t> got(want.size());
+        void* dev = nullptr;
+        if (to_dev && cudaMalloc(&dev, got.size()) != cudaSuccess) {
+            check(false, "f4 device buffer");
+            continue;
+        }
+        LoadPlan plan;
+        LoadItem it;
+        it.file = plan.file(f.path);
+        it.off = off;
+        it.bytes = n;
+        if (to_dev) it.dev = dev;
+        else it.host = got.data();
+        it.conv = conv;
+        plan.add(it);
+        Loader loader;
+        std::string err;
+        check(loader.run(plan, err), nl ? "f4 nl run" : "f4 e2m1 run");
+        if (to_dev) {
+            cudaMemcpy(got.data(), dev, got.size(), cudaMemcpyDeviceToHost);
+            cudaFree(dev);
+        }
+        check(got == want, to_dev ? (nl ? "f4 nl super-blocks on the device" : "f4 e2m1 super-blocks on the device")
+                                  : (nl ? "f4 nl super-blocks in host memory" : "f4 e2m1 super-blocks in host memory"));
+    }
+    {   // a range that is not whole super-blocks
+        std::vector<uint8_t> out(144);
+        LoadPlan plan;
+        LoadItem it;
+        it.file = plan.file(f.path);
+        it.bytes = 300;
+        it.host = out.data();
+        it.conv = conv;
+        plan.add(it);
+        Loader loader;
+        std::string err;
+        check(!loader.run(plan, err), "a range of partial super-blocks is refused");
+    }
 }
 
 void errors(const TestFile& f) {
@@ -826,6 +877,8 @@ int main() {
     conversions(f);
     bf16_blocks(Conv::Bf16ToQ8_0);
     bf16_blocks(Conv::Bf16ToQ4_0);
+    i8_f4rows(f, Conv::I8ToF4E2M1);
+    i8_f4rows(f, Conv::I8ToF4NL);
     errors(f);
     host_aligned(f);
     adjacent_device_allocations();

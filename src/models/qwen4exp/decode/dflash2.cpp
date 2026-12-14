@@ -5,6 +5,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -19,8 +20,10 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <vector>
@@ -31,6 +34,17 @@ namespace wg = basalt::kernels::wgemm;
 namespace {
 
 constexpr int kGgmlQ8_0 = 8;
+
+// --exp dflash_tree_cal: the table tree_cal 1 runs by and tree_cal 2 starts from, the kernel's built-in one (m 0 a greedy
+// draft's, 1 a drawn one's, by kernels::tree_cal_bin) with the middling bins raised to what verified windows keep there
+// (code and reasoning keep 0.49 - 0.64 of the first children whose node's top-1 share is 0.30 - 0.50; the built-in
+// table says 0.32 / 0.41), the bins above them lifted to stay non-decreasing
+constexpr float kCalAcc[2][kernels::kTreeCalBins] = {{0.12f, 0.49f, 0.54f, 0.64f, 0.75f, 0.85f, 0.93f, 0.99f},
+                                                      {0.20f, 0.52f, 0.56f, 0.63f, 0.74f, 0.85f, 0.93f, 0.99f}};
+constexpr double kCalPriorN = 12.0;   // a bin starts from the table, worth this many tested first children
+constexpr double kCalDecay = 0.995;   // a bin's older tests fade
+constexpr double kAlphaLo = 0.03, kAlphaHi = 0.30;   // the cost ratios the rule takes (a row from 3% to 30% of a round)
+constexpr int kCalEvery = 8;          // windows between two refreshes of the calibration (tree_cal 2)
 
 // An integer setting in int's range (a value outside it is refused, not truncated).
 int num(const Json& m, const char* k, bool& ok) {
@@ -106,6 +120,10 @@ void Dflash2Drafter::clear_draft_graphs() {
         if (ge != nullptr) (void) cudaGraphExecDestroy(ge);
     df_exec_.clear();
     df_gstate_.clear();
+    for (cudaGraphExec_t ge : cm_exec_)
+        if (ge != nullptr) (void) cudaGraphExecDestroy(ge);
+    cm_exec_.clear();
+    cm_gstate_.clear();
 }
 
 Dflash2Drafter::~Dflash2Drafter() {
@@ -115,6 +133,12 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);
+    if (h_tree_) cudaFreeHost(h_tree_);
+    if (h_prim_) cudaFreeHost(h_prim_);
+    if (h_tchild_) cudaFreeHost(h_tchild_);
+    if (h_cpos_) cudaFreeHost(h_cpos_);
+    if (h_cal_) cudaFreeHost(h_cal_);
+    if (h_tbest_) cudaFreeHost(h_tbest_);
     if (h_draw_) cudaFreeHost(h_draw_);
     if (h_stage_) cudaFreeHost(h_stage_);
     if (stage_done_) cudaEventDestroy(stage_done_);
@@ -403,6 +427,13 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         ln.pos3 = (int32_t*) dev((size_t) R * 3 * 4, ok);
         if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * R * 3 * 4, cudaHostAllocDefault) != cudaSuccess) ok = false;
     }
+    // the commit graphs' positions: mapped, read by a kernel of the graph (a copy node would wait on the copy engine)
+    if (ok && (cudaHostAlloc((void**) &h_cpos_, (size_t) kCommitGraphRows * 3 * 4, cudaHostAllocMapped) != cudaSuccess ||
+               cudaHostGetDevicePointer((void**) &m_cpos_, h_cpos_, 0) != cudaSuccess)) {
+        (void) cudaGetLastError();   // no graphs: commit_after launches its kernels one by one
+        if (h_cpos_) cudaFreeHost(h_cpos_);
+        h_cpos_ = m_cpos_ = nullptr;
+    }
     act_ = lane_[0].act;
     kb_ = lane_[0].kb;
     vb_ = lane_[0].vb;
@@ -439,19 +470,60 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     d_draw_ = (kernels::CandidateDrawDyn*) dev((size_t) n_sess * sizeof(kernels::CandidateDrawDyn), ok);
     drawn_valid_.assign((size_t) n_sess, 0);
     drawn_n_.assign((size_t) n_sess, 0);
+    drawn_multi_.assign((size_t) n_sess, 0);
     drawn_ids_host_.assign((size_t) n_sess * (size_t) (B - 1), 0);
-    if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
+    // h_meta_ and h_draw_ mapped too: under layer_fuse_ a solo draft's first kernel reads them (copies stay possible)
+    if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocMapped) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocMapped) != cudaSuccess ||
         cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_draw_, (size_t) n_sess * sizeof(kernels::CandidateDrawDyn), cudaHostAllocDefault) != cudaSuccess) {
+        cudaHostAlloc((void**) &h_tree_, sizeof(kernels::DraftTree), cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_prim_, 8 * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_tchild_, 8 * kernels::kSpecInferMaxChildren * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_draw_, (size_t) n_sess * sizeof(kernels::CandidateDrawDyn), cudaHostAllocMapped) != cudaSuccess) {
         err = "dflash2: out of device memory for its rings and scratch";
         return false;
+    }
+    static_assert(sizeof(kernels::CandidateDrawDyn) % 4 == 0, "a draw's settings are copied as int32 words");
+    layer_fuse_ = basalt::core::exp_flag("dflash_layer_fuse", 0) != 0;
+    if (cudaHostGetDevicePointer((void**) &m_meta_, h_meta_, 0) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &m_draw_, h_draw_, 0) != cudaSuccess) {
+        (void) cudaGetLastError();   // the draft copies its inputs
+        m_meta_ = nullptr;
+        m_draw_ = nullptr;
+    }
+    // the tree's calibration: the device's copy written once now, then from the mapped staging between drafts
+    tree_cal_ = std::clamp((int) basalt::core::exp_flag("dflash_tree_cal", 0), 0, 2);
+    if (tree_cal_ > 0) {
+        d_cal_ = (kernels::TreeCal*) dev(sizeof(kernels::TreeCal), ok);
+        bool cal_ok = ok && cudaHostAlloc((void**) &h_cal_, sizeof(kernels::TreeCal), cudaHostAllocMapped) == cudaSuccess &&
+                      cudaHostGetDevicePointer((void**) &m_cal_, h_cal_, 0) == cudaSuccess;
+        if (cal_ok && tree_cal_ == 2)
+            cal_ok = cudaHostAlloc((void**) &h_tbest_, 8 * sizeof(float), cudaHostAllocMapped) == cudaSuccess &&
+                     cudaHostGetDevicePointer((void**) &d_tbest_, h_tbest_, 0) == cudaSuccess;
+        if (cal_ok) {
+            cal_refresh(true);
+            cal_ok = cudaMemcpy(d_cal_, &cal_now_, sizeof(kernels::TreeCal), cudaMemcpyHostToDevice) == cudaSuccess;
+            cal_dirty_ = false;
+        }
+        if (!cal_ok) {
+            (void) cudaGetLastError();
+            if (!ok) { err = "dflash2: out of device memory for the tree's calibration"; return false; }
+            basalt::log::warn("basalt dflash2", "the tree's calibration has no mapped memory: --exp dflash_tree_cal stays 0");
+            tree_cal_ = 0;
+            d_cal_ = nullptr;
+        } else {
+            basalt::log::info("basalt dflash2", "tree calibration %d: alpha %.3f, first-child table %s", tree_cal_,
+                              (double) cal_now_.alpha, tree_cal_ == 2 ? "learned from verified windows" : "recalibrated");
+        }
     }
     // Let the selector publish its few words directly. A D2H copy here
     // can queue behind a whole round of expert evictions. Both take paths
     // already wait for the producer before reading these pinned buffers.
     if (cudaHostGetDevicePointer((void**) &ids_, h_ids_, 0) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &conf_, h_conf_, 0) != cudaSuccess) {
+        cudaHostGetDevicePointer((void**) &conf_, h_conf_, 0) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &d_tree_, h_tree_, 0) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &d_prim_, h_prim_, 0) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &d_tchild_, h_tchild_, 0) != cudaSuccess) {
         err = "dflash2: could not map draft output buffers";
         return false;
     }
@@ -733,7 +805,6 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     if (!has_rings(sess)) { err = "dflash2: a commit for a session without its rings"; return false; }
     Lane& ln = lane_[lane];
     if (lane == 1) s = own_;
-    const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
     // the staging is a ring: lane 0's stream is synced each round (take), lane 1's commits return once run, and the rows
     // committed between two syncs are far fewer than the ring holds
     if (ln.at + n > (int64_t) kStages * kTapRows) ln.at = 0;
@@ -741,7 +812,16 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     ln.at += n;
     for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
     cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
-    std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
+    commit_rows(ln, sess, row0, n, pos, nullptr, s);
+    if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
+    if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
+    return true;
+}
+
+void Dflash2Drafter::commit_rows(Lane& ln, int sess, int row0, int n, int64_t pos, const int32_t* cell0_dev,
+                                 cudaStream_t s) const {
+    const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
+    const kernels::PdlScope pdl(true, true);
     wg::pack(ln.taps + (size_t) row0 * K, K, K, n, ln.act, s);
     {
         const Mat* w[1] = {&fc_};
@@ -762,18 +842,85 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
             const Ring& rg = rings_[(size_t) sess][(size_t) l];
             kernels::attn_qk_prepare(nullptr, ln.kb + (size_t) (l - l0) * n * KV, ln.vb + (size_t) (l - l0) * n * KV, nullptr,
                                      D.k_norm, c_.eps, rope, ln.pos3, n, 0, c_.n_kv, nullptr, rg.k, rg.v, pos, s, c_.head_dim,
-                                     false, cap_);
+                                     false, cap_, cell0_dev);
         }
     }
-    pdl.reset();
-    if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
-    if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
+}
+
+// commit(0, sess, 0, n, pos, early_) as one launch.  A (session, width)'s first use runs the kernels one by one (their
+// first-use state is set outside a capture); build_commit_graphs captures them after that window, and the uses after
+// launch the graph: the positions come from h_cpos_ through a kernel (the same words commit copies to ln.pos3) and the
+// rings' first cell from ln.pos3[0], so one graph serves every window of that session and width.  The graph reads
+// h_cpos_ as it runs: the commit before it must have finished, which a window's end guarantees (its stream waits for
+// early_done_ and the window syncs it); one that has not falls back.  Nothing is captured here: commit_after runs inside
+// a window (its taps hook), and the instantiation may wait for the card while the window waits for this thread.
+bool Dflash2Drafter::commit_graph(int sess, int n, int64_t pos, bool& launched, std::string& err) {
+    static const bool on = basalt::core::exp_flag("dflash_commit_graph", 1) != 0;
+    launched = false;
+    if (!on || m_cpos_ == nullptr || n < 1 || n > kCommitGraphRows || sess < 0 || (size_t) sess >= rings_.size() ||
+        !has_rings(sess) || pos < 0 || pos + n > (int64_t) INT32_MAX)
+        return true;
+    if (cm_exec_.size() < rings_.size() * (size_t) kCommitGraphRows) {
+        cm_exec_.resize(rings_.size() * (size_t) kCommitGraphRows, nullptr);
+        cm_gstate_.resize(rings_.size() * (size_t) kCommitGraphRows, 0);
+    }
+    const size_t gi = (size_t) sess * (size_t) kCommitGraphRows + (size_t) (n - 1);
+    if (cm_gstate_[gi] == 0) {   // this commit warms the kernels; the graph is built after the window
+        cm_gstate_[gi] = 1;
+        cm_pending_ = true;
+        return true;
+    }
+    if (cm_gstate_[gi] != 2 || cudaEventQuery(early_done_) != cudaSuccess) return true;
+    for (int t = 0; t < n; ++t) h_cpos_[t * 3] = h_cpos_[t * 3 + 1] = h_cpos_[t * 3 + 2] = (int32_t) (pos + t);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const cudaError_t le = cudaGraphLaunch(cm_exec_[gi], early_);
+    if (le != cudaSuccess) { err = std::string("dflash2: commit graph launch: ") + cudaGetErrorString(le); return false; }
+    launched = true;
     return true;
+}
+
+void Dflash2Drafter::build_commit_graphs() {
+    if (!cm_pending_) return;
+    if (cudaEventQuery(early_done_) != cudaSuccess) return;   // an early commit still runs: the next window's end
+    cm_pending_ = false;
+    Lane& ln = lane_[0];
+    for (size_t gi = 0; gi < cm_gstate_.size(); ++gi) {
+        if (cm_gstate_[gi] != 1) continue;
+        const int sess = (int) (gi / (size_t) kCommitGraphRows), n = (int) (gi % (size_t) kCommitGraphRows) + 1;
+        if (!has_rings(sess)) continue;
+        if (cudaStreamBeginCapture(early_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cm_gstate_[gi] = 3;
+            continue;
+        }
+        kernels::copy_i32_from_mapped(ln.pos3, m_cpos_, (int64_t) n * 3, early_);
+        commit_rows(ln, sess, 0, n, 0, ln.pos3, early_);
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        const cudaError_t ee = cudaStreamEndCapture(early_, &gr);
+        if (ee == cudaSuccess && gr != nullptr && cudaGraphInstantiate(&ge, gr, 0) == cudaSuccess && ge != nullptr) {
+            (void) cudaGraphUpload(ge, early_);
+            size_t nn = 0;
+            (void) cudaGraphGetNodes(gr, nullptr, &nn);
+            (void) cudaGraphDestroy(gr);
+            cm_exec_[gi] = ge;
+            cm_gstate_[gi] = 2;
+            basalt::log::info("basalt dflash2", "captured the %d-row commit graph for session %d (%zu nodes)", n, sess, nn);
+        } else {
+            if (gr != nullptr) (void) cudaGraphDestroy(gr);
+            if (ge != nullptr) (void) cudaGraphExecDestroy(ge);
+            (void) cudaGetLastError();
+            cm_gstate_[gi] = 3;
+            basalt::log::warn("basalt dflash2", "the %d-row commit graph capture failed for session %d; staying eager", n, sess);
+        }
+    }
 }
 
 bool Dflash2Drafter::commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err) {
     if (cudaStreamWaitEvent(early_, after, 0) != cudaSuccess) { err = "dflash2: an early commit could not wait"; return false; }
-    if (!commit(0, sess, 0, n, pos, early_, err)) return false;
+    bool launched = false;
+    if (!commit_graph(sess, n, pos, launched, err)) return false;
+    if (!launched && !commit(0, sess, 0, n, pos, early_, err)) return false;
     if (cudaEventRecord(early_done_, early_) != cudaSuccess || cudaStreamWaitEvent(s, early_done_, 0) != cudaSuccess) {
         err = "dflash2: an early commit could not be joined";
         return false;
@@ -836,6 +983,16 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
     return true;
 }
 
+void Dflash2Drafter::conv_add_norm(const float* y, const float* dyn2, const float* base2, int T,
+                                   const kernels::WindowSegs& segs, const float* w, int norm_row0, cudaStream_t s) const {
+    const int64_t N = n_embd_, ld = 4LL * (N / c_.conv_group);
+    if (layer_fuse_ && kernels::dyn_conv2_add_norm_pack(y, dyn2, ld, base2, x_, T, N, c_.conv_group, w, c_.eps, norm_row0,
+                                                        act_, xn_, s, &segs))
+        return;
+    kernels::dyn_conv2_add(y, dyn2, ld, base2, x_, T, N, c_.conv_group, s, &segs);
+    wg::norm_pack(x_ + (size_t) norm_row0 * N, w, c_.eps, N, T - norm_row0, act_, xn_, s);
+}
+
 bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err, const DraftSample* sample) {
     if (sess < 0 || (size_t) sess >= rings_.size() || head_ == nullptr) {
         err = "dflash2: a draft for a session the drafter does not hold";
@@ -858,8 +1015,14 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         dd.pos0 = pos + 1;
     }
     h_draw_[sess] = dd;
+    std::atomic_thread_fence(std::memory_order_seq_cst);   // (h_meta_, h_draw_: read over the link as the draft runs)
+    static const bool tree_on = basalt::core::exp_flag("dflash_tree", 1) != 0;
+    const bool use_tree = tree_on && c_.top_k == 16 && pairs_ != nullptr && d_tree_ != nullptr && B <= 8;
     last_draft_sess_ = sess;
     last_draft_sampled_ = dd.temperature > 0.0f;
+    last_draft_tree_ = use_tree;
+    tree_valid_ = false;
+    tree_sess_ = -1;
     drawn_valid_[(size_t) sess] = 0;
     drawn_n_[(size_t) sess] = 0;
     if (!mask_x_set_) {   // the mask rows once: a draft gathers only its anchor
@@ -870,6 +1033,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     }
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
     if (map_ != nullptr && !ctx_send(&anchor, 1, s, err)) return false;
+    if (use_tree && tree_cal_ > 0) cal_publish(s);   // ahead of the draft, never inside its graph
     const int32_t* pos3 = tok_ + 1;
     static const bool use_graph = basalt::core::exp_flag("dflash_graph", 1) != 0;
     static const bool subprof = basalt::core::exp_flag("dflash_subprof", 0) != 0;
@@ -904,10 +1068,19 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     if (subprof && sp_ev[0] == nullptr)
         for (int i = 0; i < 6; ++i) cudaEventCreate(&sp_ev[i]);
     if (subprof) cudaEventRecord(sp_ev[0], s);
-    // the anchor, then 3 positions a row, in one copy (the mask rows' ids at tok_ + 1 are used once, above)
-    cudaMemcpyAsync(tok_, h_meta_, (size_t) (1 + 3 * B) * 4, cudaMemcpyHostToDevice, s);
-    cudaMemcpyAsync(d_draw_ + sess, h_draw_ + sess, sizeof(kernels::CandidateDrawDyn), cudaMemcpyHostToDevice, s);
-    cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s);
+    // the anchor, then 3 positions a row, in one copy (the mask rows' ids at tok_ + 1 are used once, above); the draw's
+    // settings; the mask rows.  Under layer_fuse_ one kernel reads the first two from mapped memory and copies the third
+    // (no node of the graph waits on the copy engine, which may be busy with the experts' uploads).
+    if (layer_fuse_ && m_meta_ != nullptr && m_draw_ != nullptr) {
+        kernels::copy_i32x3_from_mapped(tok_, m_meta_, 1 + 3 * (int64_t) B, reinterpret_cast<int32_t*>(d_draw_ + sess),
+                                        reinterpret_cast<const int32_t*>(m_draw_ + sess),
+                                        (int64_t) (sizeof(kernels::CandidateDrawDyn) / 4), reinterpret_cast<int32_t*>(x_ + N),
+                                        reinterpret_cast<const int32_t*>(mask_x_), (int64_t) D1 * N, s);
+    } else {
+        cudaMemcpyAsync(tok_, h_meta_, (size_t) (1 + 3 * B) * 4, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(d_draw_ + sess, h_draw_ + sess, sizeof(kernels::CandidateDrawDyn), cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s);
+    }
     native_embed()->gather_dev(tok_, 1, x_, s);
     if (subprof) cudaEventRecord(sp_ev[1], s);
     kernels::WindowSegs segs;
@@ -918,11 +1091,14 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     rope.theta = c_.theta;
     // the block's kernels start as programmatic dependents (each stages its weights while the one before it finishes)
     std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
+    // each sublayer ends in its convolution's add and the norm after it (conv_add_norm): the MLP's post-attention norm,
+    // the next layer's input norm, after the last layer the head's (rows 1 .. B - 1); the first layer's input norm alone
+    wg::norm_pack(x_, L_[0].attn_norm, c_.eps, N, B, act_, xn_, s);
     for (int l = 0; l < c_.layers; ++l) {
         const Layer& D = L_[(size_t) l];
         const Ring& rg = rings_[(size_t) sess][(size_t) l];
+        const bool last = l + 1 == c_.layers;
         // attention, between the convolution's two halves
-        wg::norm_pack(x_, D.attn_norm, c_.eps, N, B, act_, xn_, s);
         {
             const Mat* w[1] = {&D.conv_a};
             const int64_t r[1] = {4LL * groups};
@@ -958,9 +1134,8 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             float* y[1] = {tmp_};
             gemm(w, r, y, 1, AQ, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
         }
-        kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, x_, B, N, c_.conv_group, s, &segs);
+        conv_add_norm(tmp_, dyn_ + 2 * groups, D.base_a + 2 * N, B, segs, D.post_norm, 0, s);
         // the MLP, likewise
-        wg::norm_pack(x_, D.post_norm, c_.eps, N, B, act_, xn_, s);
         {
             const Mat* w[1] = {&D.conv_f};
             const int64_t r[1] = {4LL * groups};
@@ -996,11 +1171,11 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             float* y[1] = {tmp_};
             gemm(w, r, y, 1, c_.ff, down_act, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
         }
-        kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, x_, B, N, c_.conv_group, s, &segs);
+        conv_add_norm(tmp_, dyn_ + 2 * groups, D.base_f + 2 * N, B, segs, last ? norm_ : L_[(size_t) l + 1].attn_norm,
+                      last ? 1 : 0, s);
     }
     if (subprof) cudaEventRecord(sp_ev[2], s);
-    // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
-    wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
+    // rows 1 .. B - 1, normed by the last layer's end: the head's candidates, the selector's projection, one path
     if (topk_scr_ != nullptr) {
         if (i8_planes_) {
             static const bool hi6_only = basalt::core::exp_flag("dflash_head_hi6", 1) != 0;
@@ -1029,8 +1204,28 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     draw.q_ids = q_ids_ + (size_t) sess * (size_t) D1 * (size_t) c_.top_k;
     draw.q_p = q_p_ + (size_t) sess * (size_t) D1 * (size_t) c_.top_k;
     draw.dyn = d_draw_ + sess;
-    kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_, conf_, draw, s,
-                            nullptr, nullptr, pairs_, hot_pred_, hot_succ_, hot_idx_);
+    if (use_tree) {
+        static const float tree_th = (float) basalt::core::exp_flag("dflash_tree_th", 0.16);
+        static const float tree_bw = (float) basalt::core::exp_flag("dflash_tree_bw", 0.80);
+        static const int tree_max = std::clamp((int) basalt::core::exp_flag("dflash_tree_max", 8), 2, 8);
+        // a sampled draft's tree draws every child of a node (SpecInfer's Algorithm 1, without replacement from the
+        // node's proposal) and the sampler tests them in turn; --exp dflash_specinfer=0: one drawn child a node and
+        // backups picked by score.  dflash_specinfer_w weighs the drafter's estimate of a later child's chance, as
+        // dflash_tree_bw weighs a backup's.  The kernel reads the temperature on the device: a greedy draft's tree is
+        // the same either way.
+        static const bool specinfer = basalt::core::exp_flag("dflash_specinfer", 1) != 0;
+        static const float specinfer_w = (float) basalt::core::exp_flag("dflash_specinfer_w", 0.80);
+        // --exp dflash_tree_cal: the device's calibration in place of tree_th and the built-in table (tree_cal 2 also
+        // reads back each node's top-1 share)
+        kernels::candidate_tree16(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1,
+                                  std::min(tree_max, B), tree_th, tree_bw, draw, d_tree_, d_prim_, ids_, conf_, s,
+                                  pairs_, hot_pred_, hot_succ_, hot_idx_, d_tchild_,
+                                  specinfer ? kernels::kSpecInferMaxChildren : 0, specinfer_w,
+                                  tree_cal_ > 0 ? d_cal_ : nullptr, tree_cal_ == 2 ? d_tbest_ : nullptr);
+    } else {
+        kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_, conf_, draw, s,
+                                nullptr, nullptr, pairs_, hot_pred_, hot_succ_, hot_idx_);
+    }
     if (subprof) cudaEventRecord(sp_ev[5], s);
     pdl.reset();
     if (subprof) {
@@ -1136,9 +1331,10 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     rope.theta = c_.theta;
     kernels::GqaWindowSeg gs[kernels::kWindowSegsMax];
     std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
+    // as draft's: each sublayer's end takes the norm after it (the head's after the last, every row)
+    wg::norm_pack(x_, L_[0].attn_norm, c_.eps, N, RB, act_, xn_, s);
     for (int l = 0; l < c_.layers; ++l) {
         const Layer& D = L_[(size_t) l];
-        wg::norm_pack(x_, D.attn_norm, c_.eps, N, RB, act_, xn_, s);
         {
             const Mat* w[1] = {&D.conv_a};
             const int64_t r[1] = {4LL * groups};
@@ -1182,8 +1378,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             float* y[1] = {tmp_};
             gemm(w, r, y, 1, AQ, act_, RB, lane_[0].ws, s, kernels::q8mma::Table::Projection);
         }
-        kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, x_, RB, N, c_.conv_group, s, &segs);
-        wg::norm_pack(x_, D.post_norm, c_.eps, N, RB, act_, xn_, s);
+        conv_add_norm(tmp_, dyn_ + 2 * groups, D.base_a + 2 * N, RB, segs, D.post_norm, 0, s);
         {
             const Mat* w[1] = {&D.conv_f};
             const int64_t r[1] = {4LL * groups};
@@ -1204,10 +1399,11 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             float* y[1] = {tmp_};
             gemm(w, r, y, 1, c_.ff, act_, RB, lane_[0].ws, s, kernels::q8mma::Table::Projection);
         }
-        kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, x_, RB, N, c_.conv_group, s, &segs);
+        // every row through the head's norm after the last layer (rows 1 .. B - 1 of each block are the candidates)
+        conv_add_norm(tmp_, dyn_ + 2 * groups, D.base_f + 2 * N, RB, segs,
+                      l + 1 == c_.layers ? norm_ : L_[(size_t) l + 1].attn_norm, 0, s);
     }
-    // every row through the head's norm (rows 1 .. B - 1 of each block are the candidates), the selector's projection
-    wg::norm_pack(x_, norm_, c_.eps, N, RB, act_, xn_, s);
+    // the selector's projection
     {
         const Mat* w[1] = {&sel_h_};
         const int64_t r[1] = {c_.rank};
@@ -1246,6 +1442,7 @@ int Dflash2Drafter::take_batch(int i, cudaStream_t s, int32_t* ids, float* conf,
     if (!batch_synced_) {
         cudaStreamSynchronize(s);
         batch_synced_ = true;
+        cal_inflight_ = false;
     }
     const int D1 = drafts(), n = std::min(D1, max_n);
     std::copy(h_ids_ + (size_t) i * D1, h_ids_ + (size_t) i * D1 + n, ids);
@@ -1256,15 +1453,46 @@ int Dflash2Drafter::take_batch(int i, cudaStream_t s, int32_t* ids, float* conf,
 void Dflash2Drafter::sync_take(cudaStream_t s) {
     if (take_ev_ != nullptr) (void) cudaEventSynchronize(take_ev_);
     else cudaStreamSynchronize(s);
+    cal_inflight_ = false;   // the calibration's copy ran before the draft whose event this is
 }
 
 int Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n) {
     sync_take(s);
-    const int n = std::min(drafts(), max_n);
+    int avail = drafts();
+    tree_valid_ = false;
+    tree_multi_ = false;
+    tree_sess_ = -1;
+    cal_tree_.valid = false;
+    if (last_draft_tree_ && h_tree_ != nullptr) {
+        const int nn = std::clamp((int) h_tree_->n_nodes, 1, c_.block);
+        avail = std::max(0, nn - 1);
+        if (nn > 1 && avail <= max_n) {
+            tree_snap_ = *h_tree_;
+            tree_snap_.n_nodes = nn;
+            if (h_prim_ != nullptr) std::copy_n(h_prim_, 8, tree_prim_);
+            else std::fill_n(tree_prim_, 8, -1);
+            tree_multi_ = h_tchild_ != nullptr && h_tchild_[0] >= 0;
+            if (tree_multi_) std::copy_n(h_tchild_, 8 * kernels::kSpecInferMaxChildren, tree_child_);
+            tree_valid_ = true;
+            tree_sess_ = last_draft_sess_;
+            if (tree_cal_ == 2 && h_tbest_ != nullptr) {   // what observe_tree reads once the window has verified it
+                cal_tree_.n = std::min(nn, 8);
+                for (int i = 0; i < 8; ++i) {
+                    cal_tree_.tok[i] = tree_snap_.tokens[i];
+                    cal_tree_.par[i] = tree_snap_.parent[i];
+                    cal_tree_.best[i] = h_tbest_[i];
+                }
+                cal_tree_.drawn = last_draft_sampled_;
+                cal_tree_.valid = true;
+            }
+        }
+    }
+    const int n = std::min(avail, max_n);
     std::copy(h_ids_, h_ids_ + n, ids);
     std::copy(h_conf_, h_conf_ + n, conf);
     if (last_draft_sess_ >= 0 && (size_t) last_draft_sess_ < drawn_valid_.size()) {
         const size_t ss = (size_t) last_draft_sess_;
+        drawn_multi_[ss] = last_draft_sampled_ && last_draft_tree_ && h_tchild_ != nullptr && h_tchild_[0] >= 0;
         if (last_draft_sampled_ && n > 0) {
             drawn_valid_[ss] = 1;
             drawn_n_[ss] = n;
@@ -1300,6 +1528,98 @@ void Dflash2Drafter::clear_q(int sess) {
     if (sess >= 0 && (size_t) sess < drawn_valid_.size()) {
         drawn_valid_[(size_t) sess] = 0;
         drawn_n_[(size_t) sess] = 0;
+        drawn_multi_[(size_t) sess] = 0;
+    }
+}
+
+// The cost of a row over a one-row round from the measured round times (cal_cost_'s line through the sizes), once two
+// sizes are measured; -1 before (the line's slope would be its prior's).
+double Dflash2Drafter::cal_alpha() const {
+    int sizes = 0;
+    for (int k = 1; k <= kDraftRuleMax + 1; ++k) sizes += cal_cost_.n[k] >= 2.0 ? 1 : 0;
+    if (sizes < 2) return -1.0;
+    const double c0 = cal_cost_.cost(1), c1 = cal_cost_.cost(2) - c0;
+    if (!(c0 > 0.0) || !(c1 >= 0.0)) return -1.0;
+    return std::clamp(c1 / c0, kAlphaLo, kAlphaHi);
+}
+
+// cal_now_ from the table (tree_cal 1) or its bins' tests shrunk toward it (tree_cal 2), non-decreasing in the share, and
+// the measured alpha once there is one; marked for the device when it moved (`force`: always)
+void Dflash2Drafter::cal_refresh(bool force) {
+    static const double alpha0 = std::clamp(basalt::core::exp_flag("dflash_tree_alpha", 0.095), kAlphaLo, kAlphaHi);
+    kernels::TreeCal c;
+    c.on = 1;
+    c.alpha = (float) alpha0;
+    for (int m = 0; m < 2; ++m) {
+        float lo = 0.02f;
+        for (int b = 0; b < kernels::kTreeCalBins; ++b) {
+            const double r = tree_cal_ == 2 ? (cal_ok_[m][b] + kCalPriorN * kCalAcc[m][b]) / (cal_n_[m][b] + kCalPriorN)
+                                            : (double) kCalAcc[m][b];
+            c.acc[m][b] = std::clamp((float) r, lo, 0.995f);
+            lo = c.acc[m][b];
+        }
+    }
+    if (tree_cal_ == 2) {
+        const double a = cal_alpha();
+        if (a > 0.0) c.alpha = (float) a;
+    }
+    bool moved = force || std::fabs(c.alpha - cal_now_.alpha) > 0.01f;
+    for (int m = 0; m < 2 && !moved; ++m)
+        for (int b = 0; b < kernels::kTreeCalBins; ++b) moved = moved || std::fabs(c.acc[m][b] - cal_now_.acc[m][b]) > 0.02f;
+    if (moved) {
+        cal_now_ = c;
+        cal_dirty_ = true;
+    }
+}
+
+// cal_now_ to the device ahead of a draft on `s`: a kernel copies it from the mapped staging (the staging is rewritten
+// only once the copy before has run: sync_take)
+void Dflash2Drafter::cal_publish(cudaStream_t s) {
+    if (!cal_dirty_ || cal_inflight_ || h_cal_ == nullptr || m_cal_ == nullptr || d_cal_ == nullptr) return;
+    *h_cal_ = cal_now_;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    kernels::copy_i32_from_mapped(reinterpret_cast<int32_t*>(d_cal_), reinterpret_cast<const int32_t*>(m_cal_),
+                                  (int64_t) (sizeof(kernels::TreeCal) / 4), s);
+    cal_dirty_ = false;
+    cal_inflight_ = true;
+}
+
+void Dflash2Drafter::note_window(int sess, int T, int64_t pos) {
+    if (tree_cal_ != 2) return;
+    const auto now = std::chrono::steady_clock::now();
+    // a window right after its session's last one (it starts within that one's rows) prices that one: its rows, the
+    // draft after them and the host's work between (DraftRuleAdapt skips a size's first rounds, its graphs' capture)
+    if (sess == cal_sess_ && cal_T_ > 0 && pos > cal_pos_ && pos <= cal_pos_ + cal_T_) {
+        const double ms = std::chrono::duration<double, std::milli>(now - cal_t0_).count();
+        if (ms > 0.0 && ms < 20.0) cal_cost_.observe_ms(std::min(cal_T_, kDraftRuleMax + 1), ms);
+    }
+    cal_sess_ = sess;
+    cal_T_ = T;
+    cal_pos_ = pos;
+    cal_t0_ = now;
+    if (++cal_windows_ % kCalEvery == 0) cal_refresh(false);
+}
+
+void Dflash2Drafter::observe_tree(const kernels::DraftTree& t, const int* path, int L, int rows) {
+    if (tree_cal_ != 2 || !cal_tree_.valid || path == nullptr) return;
+    cal_tree_.valid = false;   // one window a tree
+    const int n = std::min({rows, (int) t.n_nodes, cal_tree_.n, 8});
+    if (n < 2 || L < 1 || path[0] != 0) return;
+    for (int i = 0; i < n; ++i)   // the tree take() read, as the window ran it
+        if (t.tokens[i] != cal_tree_.tok[i] || t.parent[i] != cal_tree_.par[i]) return;
+    const int m = cal_tree_.drawn ? 1 : 0;
+    for (int k = 0; k < L && k < n; ++k) {
+        const int u = path[k];
+        if (u < 0 || u >= n) break;
+        int first = -1;   // the node's first child in the window (the children of a node are made in turn)
+        for (int j = u + 1; j < n && first < 0; ++j)
+            if (t.parent[j] == u) first = j;
+        const float bp = cal_tree_.best[u];
+        if (first < 0 || !(bp >= 0.0f)) continue;
+        const int b = kernels::tree_cal_bin(bp);
+        const bool kept = k + 1 < L && path[k + 1] == first;
+        cal_ok_[m][b] = kCalDecay * cal_ok_[m][b] + (kept ? 1.0 : 0.0);
+        cal_n_[m][b] = kCalDecay * cal_n_[m][b] + 1.0;
     }
 }
 

@@ -4,6 +4,7 @@
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/sampler.hpp"
 #define GGML_COMMON_DECL_CUDA
 #include "basalt/ggml/ggml_common.h"
 #include "philox.cuh"
@@ -661,6 +662,16 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     }
 }
 
+// One value of the convolution: channel c of row t (element i = t * H + c), dr row t of dyn, b0 / b1 base[c] and
+// base[H + c].  Its roundings are spelled out (no contraction is left to the compiler), so every kernel that takes the
+// value through here - dyn_conv2_kernel and the fused dyn_conv2_add_norm_kernel - computes the same bits.
+__device__ __forceinline__ float dyn_conv2_value(const float* x, const float* dr, float b0, float b1, int64_t i, int64_t c,
+                                                 int64_t H, int group, int64_t groups, bool prev) {
+    float acc = __fmul_rn(__fadd_rn(b0, dr[c / group]), x[i]);
+    if (prev) acc = __fmaf_rn(__fadd_rn(b1, dr[groups + c / group]), x[i - H], acc);
+    return acc;
+}
+
 // Mode 0: out = the convolution; 1: out += it (bitwise add_scaled after mode 0); 2: its bf16 rows into out16
 // (bitwise window_gemm's pack after mode 0)
 template <int Mode>
@@ -673,11 +684,66 @@ __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dy
     const int64_t t = i / H, c = i % H;
     const int64_t groups = H / group;
     const float* dr = dyn + t * ld_dyn;
-    float acc = (base[c] + dr[c / group]) * x[i];
-    if (t > seg_first(segs, (int) t)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
+    const float acc = dyn_conv2_value(x, dr, base[c], base[H + c], i, c, H, group, groups, t > seg_first(segs, (int) t));
     if constexpr (Mode == 0) out[i] = acc;
-    else if constexpr (Mode == 1) out[i] += acc;
+    else if constexpr (Mode == 1) out[i] = __fadd_rn(out[i], acc);
     else out16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(acc));
+}
+
+// dyn_conv2_kernel<1> then window_gemm's norm_pack_kernel<float> on the sums, a block of kConvNormThreads a row: thread
+// tid takes channels tid, tid + 512, .. (norm_pack's mapping, its sums in its order through the same block_sum), the
+// row's sums held in registers between the two.  Rows before norm_row0 only take the add.
+constexpr int kConvNormThreads = 512;   // = window_gemm's kPackThreads: the norm's sums in norm_pack's order
+constexpr int kConvNormHeld = 16;       // = its kPackHeld
+__global__ void __launch_bounds__(kConvNormThreads) dyn_conv2_add_norm_kernel(
+        const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* out, int64_t H, int group,
+        const float* __restrict__ w, float eps, int norm_row0, uint16_t* act, float* xn, WindowSegs segs) {
+    __shared__ float red[32];
+    pdl_launch_dependents();
+    const int tid = (int) threadIdx.x, bd = (int) blockDim.x;
+    const int64_t t = blockIdx.x;
+    const bool normed = t >= norm_row0;   // the block's own: a block that does not norm returns before the sum's barriers
+    const int n = (int) (H > tid ? (H - tid + bd - 1) / bd : 0);   // this thread's channels: tid + j * bd
+    // the weights are constant: read before the wait
+    float b0[kConvNormHeld], b1[kConvNormHeld], wv[kConvNormHeld];
+#pragma unroll
+    for (int j = 0; j < kConvNormHeld; ++j) {
+        const int64_t c = tid + (int64_t) j * bd;
+        b0[j] = j < n ? base[c] : 0.0f;
+        b1[j] = j < n ? base[H + c] : 0.0f;
+        wv[j] = j < n && normed ? w[c] : 0.0f;
+    }
+    pdl_wait();
+    const int64_t groups = H / group;
+    const float* dr = dyn + t * ld_dyn;
+    const bool prev = t > seg_first(segs, (int) t);
+    float v[kConvNormHeld];
+#pragma unroll
+    for (int j = 0; j < kConvNormHeld; ++j) {
+        v[j] = 0.0f;
+        if (j < n) {
+            const int64_t c = tid + (int64_t) j * bd, i = t * H + c;
+            v[j] = __fadd_rn(out[i], dyn_conv2_value(x, dr, b0[j], b1[j], i, c, H, group, groups, prev));
+            out[i] = v[j];
+        }
+    }
+    if (!normed) return;
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kConvNormHeld; ++j)
+        if (j < n) ss = fmaf(v[j], v[j], ss);
+    const float inv = rsqrtf(block_sum(ss, red) / (float) H + eps);
+    const int64_t r = t - norm_row0;
+    float* yr = xn ? xn + r * H : nullptr;
+    uint16_t* o = act + r * H;
+#pragma unroll
+    for (int j = 0; j < kConvNormHeld; ++j)
+        if (j < n) {
+            const int64_t c = tid + (int64_t) j * bd;
+            const float y = v[j] * inv * wv[j];
+            if (yr) yr[c] = y;
+            o[c] = __bfloat16_as_ushort(__float2bfloat16_rn(y));
+        }
 }
 
 // candidate k's score at position p: its log probability plus the selector's dot v (0 without a predecessor)
@@ -1355,6 +1421,20 @@ void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const floa
     check("dyn_conv2_bf16");
 }
 
+int64_t dyn_conv2_add_norm_pack_max_h() { return (int64_t) kConvNormHeld * kConvNormThreads; }
+
+bool dyn_conv2_add_norm_pack(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T,
+                             int64_t H, int group, const float* w, float eps, int norm_row0, void* act, float* xn,
+                             void* stream, const WindowSegs* segs) {
+    if (H <= 0 || H > dyn_conv2_add_norm_pack_max_h() || group <= 0 || norm_row0 < 0 || T > (int64_t) INT32_MAX)
+        return false;
+    if (T <= 0) return true;
+    launch_pdl(dyn_conv2_add_norm_kernel, dim3((unsigned) T), dim3(kConvNormThreads), 0, (cudaStream_t) stream, x, dyn,
+               ld_dyn, base, out, H, group, w, eps, norm_row0, (uint16_t*) act, xn, segs ? *segs : WindowSegs{});
+    check("dyn_conv2_add_norm_pack");
+    return true;
+}
+
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
                     void* stream, const float* u_scale, const float* c_scale, float* pairs,
@@ -1557,6 +1637,390 @@ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, c
     candidate_tree_kernel<<<1, rank, (size_t) rank * sizeof(float), (cudaStream_t) stream>>>(
         lp_rows, stride, top, h, pred, succ, rank, anchor, max_depth, n_nodes, out, u_scale, c_scale);
     check("candidate_tree");
+}
+
+__global__ void candidate_tree16_kernel(const float* __restrict__ lp_rows, int stride, const int32_t* __restrict__ anchor,
+                                        int n, int max_nodes, float tree_th, float backup_w,
+                                        const float* __restrict__ pairs, CandidateDraw draw,
+                                        DraftTree* __restrict__ out, int32_t* __restrict__ primary_tok,
+                                        int32_t* __restrict__ ids, float* __restrict__ conf,
+                                        int32_t* __restrict__ tree_children, int max_children, float child_w,
+                                        const TreeCal* __restrict__ cal, float* __restrict__ best_p) {
+    pdl_wait();
+    constexpr unsigned mask = 0xffffu;
+    const int lane = (int) threadIdx.x;
+    if (lane >= 16) return;
+    // the calibration (TreeCal): its table in shared memory, its alpha in tree_th's place
+    __shared__ float s_cal_acc[2][kTreeCalBins];
+    const bool cal_on = cal != nullptr && cal->on != 0;
+    if (cal_on) s_cal_acc[lane / kTreeCalBins][lane % kTreeCalBins] = cal->acc[lane / kTreeCalBins][lane % kTreeCalBins];
+    if (cal_on && cal->alpha > 0.0f) tree_th = cal->alpha;
+
+    __shared__ float ordered[16];
+    __shared__ int32_t exp_ids[8][16];
+    __shared__ float exp_p[8][16];
+    __shared__ float exp_mass_p[8][16];
+    __shared__ float exp_best_p[8];
+    __shared__ int exp_primary_k[8];
+    __shared__ uint8_t exp_used[8][16];
+    __shared__ uint8_t exp_ready[8];
+    __shared__ int32_t node_tok[8], node_par[8], node_dep[8], node_cand_k[8];
+    __shared__ float node_path_p[8], node_edge_p[8], node_gain[8];
+    __shared__ int32_t node_has_primary[8], node_prim_tok[8];
+    __shared__ int32_t s_n_nodes;
+    __shared__ int32_t s_expand_u;
+    // A multi-child tree (a sampled draft with max_children > 1): node u drew the lanes si_k[u][0 .. si_drawn[u]) of
+    // its row in turn, each from its proposal without the tokens before it (si_gone[u]: their lanes), and the first
+    // si_added[u] of them are tree nodes.  The one after those is drawn as soon as the child before it is a node, so
+    // the queue ranks the token itself; it is listed for the sampler whether or not it becomes a node (tree_children),
+    // which is what lets that choice read the token.  si_res[u]: the drafter's own estimate of what is left of the
+    // target after the node's children (mass_p through the sampler's rounds), si_reach[u] its chance that all of them
+    // are turned down, si_alpha[u] / si_gain[u] the pending child's chance and gain.
+    __shared__ int32_t si_k[8][kSpecInferMaxChildren];
+    __shared__ int32_t si_drawn[8], si_added[8];
+    __shared__ uint32_t si_gone[8];
+    __shared__ float si_res[8][16];
+    __shared__ float si_reach[8], si_alpha[8], si_gain[8];
+
+    const float temp = draw.dyn ? draw.dyn->temperature : draw.temperature;
+    const float top_p = draw.dyn ? draw.dyn->top_p : 1.0f;
+    const float min_p = draw.dyn ? draw.dyn->min_p : 0.0f;
+    const int32_t top_k = draw.dyn ? draw.dyn->top_k : 0;
+    const uint64_t seed = draw.dyn ? draw.dyn->seed : draw.seed;
+    const int64_t pos0 = draw.dyn ? draw.dyn->pos0 : draw.pos0;
+    const float inv_t = temp > 0.0f ? 1.0f / temp : 0.0f;
+    const int lim_nodes = max_nodes < 8 ? max_nodes : 8;
+    const bool multi = temp > 0.0f && max_children > 1 && tree_children != nullptr;
+    const int lim_children = max_children < kSpecInferMaxChildren ? max_children : kSpecInferMaxChildren;
+
+    if (lane < 8) {
+        exp_ready[lane] = 0;
+        exp_primary_k[lane] = -1;
+        node_has_primary[lane] = 0;
+        node_prim_tok[lane] = -1;
+        si_drawn[lane] = -1;   // the node's first child is not noted yet
+        si_added[lane] = 0;
+        si_gone[lane] = 0u;
+        si_reach[lane] = 1.0f;
+        si_alpha[lane] = 0.0f;
+        si_gain[lane] = 0.0f;
+    }
+    if (lane == 0) {
+        node_tok[0] = *anchor;
+        node_par[0] = -1;
+        node_dep[0] = 0;
+        node_cand_k[0] = 0;
+        node_path_p[0] = 1.0f;
+        node_edge_p[0] = 1.0f;
+        node_gain[0] = 1.0f;
+        s_n_nodes = 1;
+        s_expand_u = (*anchor >= 0 && n > 0) ? 0 : -1;
+    }
+    __syncwarp(mask);
+
+    auto expand_node = [&](int u) {
+        const int p = node_dep[u];
+        if (p >= n) return;
+        const int prev_k = (u == 0) ? 0 : node_cand_k[u];
+        const float* row = lp_rows + (size_t) p * stride;
+        const int cand = __float_as_int(row[2 + 2 * lane]);
+        const float v = (node_tok[u] >= 0 && cand >= 0) ? pairs[((size_t) p * 16 + prev_k) * 16 + lane] : 0.0f;
+        const float sc = candidate_score(row, lane, v, p, nullptr, nullptr);
+        const bool valid = cand >= 0 && !isnan(sc);
+        float highest = valid ? sc : -INFINITY;
+#pragma unroll
+        for (int j = 8; j; j >>= 1) highest = fmaxf(highest, __shfl_xor_sync(mask, highest, j));
+        unsigned best_bits = __ballot_sync(mask, valid && sc == highest);
+        if (!best_bits) best_bits = __ballot_sync(mask, cand >= 0);
+        const int best = best_bits ? (__ffs(best_bits) - 1) : -1;
+        const bool finite = isfinite(highest);
+        const float mass = finite && valid && sc > -INFINITY ? expf(sc - highest) : 0.0f;
+        float z = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) z += __shfl_sync(mask, mass, j);
+        if (!finite) z = best >= 0 ? 1.0f : 0.0f;
+        const float mass_p = (z > 0.0f) ? (mass / z) : (lane == best ? 1.0f : 0.0f);
+
+        int pick = best;
+        float prob = mass_p;
+        if (temp > 0.0f && finite) {
+            const bool ok = valid && sc > -INFINITY;
+            bool keep = ok;
+            if ((top_k > 0 && top_k < 16) || (top_p > 0.0f && top_p < 1.0f) || min_p > 0.0f) {
+                const float val = ok ? sc : -INFINITY;
+                int rank = 0;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float other = __shfl_sync(mask, val, j);
+                    rank += (other > val || (other == val && j < lane));
+                }
+                const int m = __popc(__ballot_sync(mask, ok));
+                const int limit = top_k > 0 ? min(m, top_k) : m;
+                keep = ok && rank < limit;
+                if (limit > 1 && top_p > 0.0f && top_p < 1.0f) {
+                    ordered[rank] = keep ? mass : 0.0f;
+                    __syncwarp(mask);
+                    const float sorted = ordered[lane];
+                    __syncwarp(mask);
+                    float z1 = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) z1 += __shfl_sync(mask, sorted, j);
+                    const float part = z1 > 0.0f ? (sorted / z1) : 0.0f;
+                    float before = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 15; ++j) {
+                        const float q = __shfl_sync(mask, part, j);
+                        if (j < rank) before += q;
+                    }
+                    keep = keep && before < top_p;
+                }
+                if (min_p > 0.0f && rank > 0 && sc < highest + logf(min_p)) keep = false;
+            }
+            float w = keep ? (sc == highest ? 1.0f : expf((sc - highest) * inv_t)) : 0.0f;
+            float zt = 0.0f, cum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                zt += __shfl_sync(mask, w, j);
+                if (lane == j) cum = zt;
+            }
+            // a multi-child tree's draws: one counter a tree (its pos0: no later tree's draw has the number of a draw
+            // this tree made for a node the window never reached) and purposes of their own
+            const float u01 = multi ? philox_uniform(seed, (uint64_t) pos0,
+                                                     kPhiloxTreeDraft + (uint32_t) (u * kSpecInferMaxChildren))
+                                    : philox_uniform(seed, (uint64_t) (pos0 + p), kPhiloxDraft + (uint32_t) u);
+            const float u_rng = u01 * zt;
+            const unsigned take = __ballot_sync(mask, w > 0.0f && u_rng < cum);
+            if (take) pick = __ffs(take) - 1;
+            prob = zt > 0.0f ? (w / zt) : (lane == best ? 1.0f : 0.0f);
+        }
+        exp_ids[u][lane] = cand;
+        exp_p[u][lane] = prob;
+        exp_mass_p[u][lane] = mass_p;
+        exp_used[u][lane] = 0;
+        const float bp = best >= 0 ? __shfl_sync(mask, mass_p, best) : 0.0f;
+        if (lane == 0) {
+            exp_best_p[u] = bp;
+            exp_primary_k[u] = (temp > 0.0f) ? pick : -1;
+            exp_ready[u] = 1;
+        }
+        __syncwarp(mask);
+    };
+
+    if (s_expand_u == 0) expand_node(0);
+
+    auto cal_acc = [&](float p, bool drawn_mode) -> float {
+        // a calibrated table's bins are flat: candidates of one bin tie, and the likelier one goes first
+        if (cal_on) return s_cal_acc[drawn_mode ? 1 : 0][tree_cal_bin(p)] + 1e-4f * p;
+        if (drawn_mode)
+            return p < 0.30f ? 0.20f : p < 0.50f ? 0.41f : p < 0.70f ? 0.52f : p < 0.80f ? 0.63f
+                 : p < 0.90f ? 0.74f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;
+        return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f : p < 0.70f ? 0.50f : p < 0.80f ? 0.64f
+             : p < 0.90f ? 0.75f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;
+    };
+
+    float exp_tok = 1.0f;
+    for (int node = 1; node < lim_nodes; ++node) {
+        if (lane == 0) {
+            int best_u = -1, best_k = -1;
+            float best_gain = -1.0f;
+            for (int u = 0; u < node; ++u) {
+                if (!exp_ready[u]) continue;
+                if (multi) {
+                    if (si_drawn[u] < 0) {   // the first child, drawn when the node was expanded
+                        const int pk = exp_primary_k[u];
+                        uint32_t gone = 0u;
+                        for (int k = 0; k < 16; ++k)
+                            if (exp_ids[u][k] < 0) gone |= 1u << k;
+                        si_gone[u] = gone;
+                        const bool ok = pk >= 0 && exp_ids[u][pk] >= 0 && exp_p[u][pk] > 0.0f;
+                        si_k[u][0] = ok ? pk : -1;
+                        si_drawn[u] = ok ? 1 : 0;
+                    }
+                    const int m = si_added[u];
+                    if (m >= si_drawn[u]) continue;   // no child is pending: the proposal is used up, or the node is full
+                    // the first child's gain does not read its token (the calibrated chance of the node's draw), so a
+                    // node without children lists none; a later child's does, and the child is listed either way
+                    const float g = m == 0 ? node_path_p[u] * cal_acc(exp_best_p[u], true) : si_gain[u];
+                    if (g > best_gain) { best_gain = g; best_u = u; best_k = si_k[u][m]; }
+                } else if (temp > 0.0f) {
+                    const int pk = exp_primary_k[u];
+                    const float acc1 = cal_acc(exp_best_p[u], true);
+                    if (!node_has_primary[u]) {
+                        if (pk >= 0 && !exp_used[u][pk] && exp_ids[u][pk] >= 0) {
+                            const float g = node_path_p[u] * acc1;
+                            if (g > best_gain) { best_gain = g; best_u = u; best_k = pk; }
+                        }
+                    } else {
+                        // Backup children under u (distinct from existing children of u):
+                        // exact residual hit mass max(0, P - Q) plus mismatch share on rejection.
+                        for (int k = 0; k < 16; ++k) {
+                            if (exp_used[u][k] || exp_ids[u][k] < 0) continue;
+                            bool dup = false;
+                            for (int c = u + 1; c < node; ++c)
+                                if (node_par[c] == u && node_tok[c] == exp_ids[u][k]) { dup = true; break; }
+                            if (dup) continue;
+                            const float res_p = fmaxf(0.0f, exp_mass_p[u][k] - exp_p[u][k]);
+                            const float est = res_p + backup_w * (1.0f - acc1) * exp_mass_p[u][k];
+                            const float g = node_path_p[u] * est;
+                            if (g > best_gain) { best_gain = g; best_u = u; best_k = k; }
+                        }
+                    }
+                } else {
+                    for (int k = 0; k < 16; ++k) {
+                        if (exp_used[u][k] || exp_ids[u][k] < 0) continue;
+                        bool dup = false;
+                        for (int c = u + 1; c < node; ++c)
+                            if (node_par[c] == u && node_tok[c] == exp_ids[u][k]) { dup = true; break; }
+                        if (dup) continue;
+                        const bool is_first = !node_has_primary[u];
+                        const float est = is_first ? cal_acc(exp_p[u][k], false) : (backup_w * exp_p[u][k]);
+                        const float g = node_path_p[u] * est;
+                        if (g > best_gain) { best_gain = g; best_u = u; best_k = k; }
+                    }
+                }
+            }
+            // Optimal marginal tok/ms rule: add node k iff gain > alpha * E / (1 + alpha * (k - 1))
+            const float req = tree_th > 0.0f ? (tree_th * exp_tok / (1.0f + tree_th * (float) (node - 1))) : 0.0f;
+            if (best_u < 0 || best_gain < req) {
+                s_expand_u = -1;
+            } else {
+                exp_used[best_u][best_k] = 1;
+                node_tok[node] = exp_ids[best_u][best_k];
+                node_par[node] = best_u;
+                node_dep[node] = node_dep[best_u] + 1;
+                node_cand_k[node] = best_k;
+                node_edge_p[node] = exp_p[best_u][best_k];
+                node_path_p[node] = best_gain;
+                node_gain[node] = best_gain;
+                exp_tok += best_gain;
+                if (multi) {
+                    // child m of best_u is a node: the estimate goes through the sampler's round for it (the target's
+                    // residual over this round's proposal, the proposal without the child's token), then the next
+                    // child is drawn from what is left of the proposal
+                    const int u = best_u, m = si_added[u];
+                    const int32_t tok = exp_ids[u][best_k];
+                    float rem = 0.0f;
+                    for (int k = 0; k < 16; ++k)
+                        if (!((si_gone[u] >> k) & 1u) && exp_p[u][k] > 0.0f) rem += exp_p[u][k];
+                    if (m == 0) {
+                        node_has_primary[u] = 1;
+                        node_prim_tok[u] = tok;
+                        for (int k = 0; k < 16; ++k) si_res[u][k] = exp_ids[u][k] >= 0 ? exp_mass_p[u][k] : 0.0f;
+                        si_reach[u] = 1.0f - cal_acc(exp_best_p[u], true);
+                    } else {
+                        si_reach[u] *= 1.0f - si_alpha[u];
+                    }
+                    float left = 0.0f;
+                    for (int k = 0; k < 16; ++k) {
+                        const bool in_q = !((si_gone[u] >> k) & 1u) && exp_p[u][k] > 0.0f && rem > 0.0f;
+                        const float r = fmaxf(si_res[u][k] - (in_q ? exp_p[u][k] / rem : 0.0f), 0.0f);
+                        si_res[u][k] = r;
+                        left += r;
+                    }
+                    for (int k = 0; k < 16; ++k) {
+                        si_res[u][k] = left > 0.0f ? si_res[u][k] / left : 0.0f;
+                        if (exp_ids[u][k] == tok) si_gone[u] |= 1u << k;   // the token, every lane that lists it
+                    }
+                    si_added[u] = m + 1;
+                    si_alpha[u] = 0.0f;
+                    si_gain[u] = 0.0f;
+                    if (m + 1 < lim_children) {
+                        const uint32_t purpose = kPhiloxTreeDraft + (uint32_t) (u * kSpecInferMaxChildren + m + 1);
+                        const int nk = specinfer_draw(exp_p[u], 16, si_gone[u], philox_uniform(seed, (uint64_t) pos0, purpose));
+                        if (nk >= 0) {
+                            float rem1 = 0.0f, mass1 = 0.0f;
+                            for (int k = 0; k < 16; ++k) {
+                                if ((si_gone[u] >> k) & 1u) continue;
+                                if (exp_p[u][k] > 0.0f) rem1 += exp_p[u][k];
+                                mass1 += exp_mass_p[u][k];
+                            }
+                            si_k[u][m + 1] = nk;
+                            si_drawn[u] = m + 2;
+                            // the chance the sampler keeps it, by the drafter's guess of what is left of the target once
+                            // the children before it are turned down: its residual were the drafter right about the
+                            // target, and - it was wrong about them - its own distribution over the tokens left
+                            constexpr float mismatch = 0.5f;
+                            const float guess = (1.0f - mismatch) * si_res[u][nk] +
+                                                mismatch * (mass1 > 0.0f ? exp_mass_p[u][nk] / mass1 : 0.0f);
+                            si_alpha[u] = child_w * fminf(1.0f, guess * rem1 / exp_p[u][nk]);
+                            si_gain[u] = node_path_p[u] * si_reach[u] * si_alpha[u];
+                        }
+                    }
+                } else if (temp > 0.0f) {
+                    if (best_k == exp_primary_k[best_u]) {
+                        node_has_primary[best_u] = 1;
+                        node_prim_tok[best_u] = node_tok[node];
+                    }
+                } else if (!node_has_primary[best_u]) {
+                    node_has_primary[best_u] = 1;
+                }
+                s_n_nodes = node + 1;
+                s_expand_u = (node + 1 < lim_nodes && node_dep[node] < n) ? node : -1;
+            }
+        }
+        __syncwarp(mask);
+        if (s_n_nodes <= node) break;
+        if (s_expand_u == node) expand_node(node);
+    }
+
+    const int nn = s_n_nodes;
+    if (lane == 0) {
+        out->n_nodes = nn;
+        uint32_t m[8];
+        for (int i = 0; i < nn; ++i) {
+            out->tokens[i] = node_tok[i];
+            out->parent[i] = node_par[i];
+            out->depth[i] = node_dep[i];
+            out->edge_p[i] = node_edge_p[i];
+            m[i] = (i == 0) ? 1u : (m[node_par[i]] | (1u << i));
+            out->mask[i] = m[i];
+        }
+        for (int i = 0; i < n; ++i) {
+            if (i + 1 < nn) {
+                ids[i] = node_tok[i + 1];
+                conf[i] = node_gain[i + 1];
+            } else {
+                ids[i] = 0;
+                conf[i] = 0.0f;
+            }
+        }
+    }
+    if (primary_tok != nullptr && lane < 8) {
+        primary_tok[lane] = (lane < nn && node_has_primary[lane]) ? node_prim_tok[lane] : -1;
+    }
+    if (best_p != nullptr && lane < 8) best_p[lane] = lane < nn && exp_ready[lane] ? exp_best_p[lane] : -1.0f;
+    if (tree_children != nullptr && lane < 8) {
+        // node `lane`'s children in the order drawn, the pending one after them; none for a node without a tree child
+        const bool on = multi && lane < nn && si_added[lane] > 0;
+        for (int m = 0; m < kSpecInferMaxChildren; ++m)
+            tree_children[lane * kSpecInferMaxChildren + m] = on && m < si_drawn[lane] ? exp_ids[lane][si_k[lane][m]] : -1;
+    }
+    if (draw.q_ids != nullptr && draw.q_p != nullptr) {
+        for (int u = 0; u < n; ++u) {
+            const bool active = (u < nn && node_has_primary[u] != 0);
+            draw.q_ids[(size_t) u * 16 + lane] = active ? exp_ids[u][lane] : -1;
+            draw.q_p[(size_t) u * 16 + lane] = active ? exp_p[u][lane] : 0.0f;
+        }
+    }
+}
+
+void candidate_tree16(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
+                      const uint16_t* succ, int rank, const int32_t* anchor, int n, int max_nodes,
+                      float tree_th, float backup_w, const CandidateDraw& draw, DraftTree* out,
+                      int32_t* primary_tok, int32_t* ids, float* conf, void* stream, float* pairs,
+                      const uint16_t* hot_pred, const uint16_t* hot_succ, const int32_t* hot_idx,
+                      int32_t* tree_children, int max_children, float child_w, const TreeCal* cal, float* best_p) {
+    if (n <= 0 || top != 16 || pairs == nullptr || out == nullptr || max_nodes < 2 || max_nodes > 8) {
+        basalt::log::error("basalt", "candidate_tree16: invalid args n=%d top=%d max_nodes=%d", n, top, max_nodes);
+        std::exit(1);
+    }
+    const cudaStream_t st = (cudaStream_t) stream;
+    launch_pdl(candidate_pairs_kernel, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (top * 32)), 0, st,
+               lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, hot_pred, hot_succ, hot_idx);
+    launch_pdl(candidate_tree16_kernel, dim3(1), dim3(32), 0, st,
+               lp_rows, stride, anchor, n, max_nodes, tree_th, backup_w, (const float*) pairs, draw,
+               out, primary_tok, ids, conf, tree_children, max_children, child_w, cal, best_p);
+    check("candidate_tree16");
 }
 
 __global__ void compact_tree_rec_kernel(float* __restrict__ dacc, int H, float* __restrict__ rec_h,

@@ -105,6 +105,13 @@ public:
     static constexpr int64_t kStreamAllMinPeer = 6144;
     static void set_stream_all_min(int64_t tokens);
 
+    /// --exp dense_nvfp4: the dense weights the prompt path reads include 4-bit row-scaled ones, the largest of
+    /// `largest_codes` int8 codes and the widest of `widest_in` inputs (0: none, the default).  Every layout made from
+    /// now on (init, relayout, bytes_needed) holds a buffer they are dequantized into as int8 rows: the largest whole,
+    /// at most kF4ScratchMax, never fewer than 128 rows of the widest.
+    static constexpr uint64_t kF4ScratchMax = 32ull << 20;
+    static void set_f4_scratch(uint64_t largest_codes, int64_t widest_in);
+
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
     /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.
     static void set_ring_depth(int slots);

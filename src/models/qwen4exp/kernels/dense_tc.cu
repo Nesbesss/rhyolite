@@ -14,9 +14,11 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #define GGML_COMMON_DECL_CUDA
@@ -47,6 +49,19 @@ template<> struct Fmt<11> { static constexpr int SB = 110; };
 template<> struct Fmt<42> { static constexpr int SB = 72; };   // four 64-value Q2_0 blocks
 // the int8-row form: a row's codes alone (256 a super-block), its FP32 scale past the matrix's codes, applied to the sum
 template<> struct Fmt<kNativeI8Row> { static constexpr int SB = 256; };
+// the 4-bit row forms (native_mmvq.hpp): 16 E4M3 per-16 scales, then 8 x 16 B IQ4_XS-ordered nibble blocks; the FP32 row
+// scales past the matrix's 256-byte padded codes (f4row_codes_bytes), applied to the sum with 2^-E
+template<> struct Fmt<kNativeF4Row> { static constexpr int SB = (int) kF4RowSbBytes; };
+template<> struct Fmt<kNativeF4RowNL> { static constexpr int SB = (int) kF4RowSbBytes; };
+static_assert(kF4RowSbBytes == 144, "an F4 super-block: 16 scale bytes and 128 nibble bytes");
+// is_f4row for device code and constant expressions on both sides
+__host__ __device__ constexpr bool f4_type(int t) { return t == kNativeF4Row || t == kNativeF4RowNL; }
+// the F4 forms' 2^-E: E = 5 for kNativeF4Row's 2 x E2M1 codebook, 8 for kNativeF4RowNL's IQ4_NL one
+__host__ __device__ constexpr float f4_pow2(int t) { return t == kNativeF4Row ? 0.03125f : 0.00390625f; }
+// the F4 codebooks as iq4_lookup's table words (immediates: no table load in the kernels): 2 x E2M1 {0, 1, 2, 3, 4, 6, 8,
+// 12, -0, -1, -2, -3, -4, -6, -8, -12} and IQ4_NL (dtc_iq4nl's bytes)
+constexpr uint32_t kF4E2m1T0 = 0x03020100u, kF4E2m1T1 = 0x0C080604u, kF4E2m1T2 = 0xFDFEFF00u, kF4E2m1T3 = 0xF4F8FAFCu;
+constexpr uint32_t kF4NlT0 = 0xBFAD9881u, kF4NlT1 = 0xF6EADDCFu, kF4NlT2 = 0x26190D01u, kF4NlT3 = 0x71594535u;
 
 // a staged row of a slot: two super-blocks from the 16-byte unit holding their first byte, padded to an odd number
 // of 16-byte units so the eight rows a load touches fall in different banks
@@ -88,6 +103,12 @@ __device__ __forceinline__ uint2 iq4_lookup(uint32_t q4, uint32_t t0, uint32_t t
     const uint32_t r0 = __byte_perm(__byte_perm(t0, t1, q4), __byte_perm(t2, t3, q4), sel);
     const uint32_t r1 = __byte_perm(__byte_perm(t0, t1, q4 >> 16), __byte_perm(t2, t3, q4 >> 16), sel >> 16);
     return make_uint2(__byte_perm(r0, r1, 0x6420), __byte_perm(r0, r1, 0x7531));
+}
+// the two E4M3FN codes in the low 16 bits of v (the low byte .x) as floats: cvt.rn.f16x2.e4m3x2 (sm_89+), then to float.
+// Exact: every finite E4M3FN value, its subnormals (m 2^-9) and signed zero included, is an FP16 value (the code 0x7F / 0xFF,
+// NaN, is never stored)
+__device__ __forceinline__ float2 e4m3x2_float2(uint32_t v) {
+    return __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (v & 0xFFFFu), __NV_E4M3));
 }
 
 // IQ3_S: the grid word g with byte j negated where bit j of nib is set
@@ -249,6 +270,41 @@ __device__ __forceinline__ void half_sb_terms(float (&acc)[4], const uint8_t* co
 #pragma unroll
             for (int q = 0; q < 4; ++q) acc[q] = fmaf(x.d8[i][q & 1], (float) d[q], acc[q]);
         }
+    } else if constexpr (f4_type(TYPE)) {   // the F4 row forms: scales[16] (E4M3), then qs[128]; 4-byte aligned
+        // block j = 4n + i: bytes 16 + 16 j + 4t.. hold values 32 j + 4t.. (low nibbles, group 2 j) and 32 j + 16 + 4t..
+        // (high nibbles, group 2 j + 1), IQ4_XS's order; the half's eight group scales are bytes 8n..8n + 7.  Two mma_k16
+        // per block as Q6_K's 16-value scales: each half's exact integer dot (|dot| < 2^18) times its scale is exact, so
+        // a term rounds twice, in a fixed order: fma(s1, dot1, s0 dot0), then fma(d8, that, acc).  The row's scale and
+        // 2^-E at the end (f4row_out).
+        constexpr bool nl = TYPE == kNativeF4RowNL;
+        constexpr uint32_t T0 = nl ? kF4NlT0 : kF4E2m1T0, T1 = nl ? kF4NlT1 : kF4E2m1T1, T2 = nl ? kF4NlT2 : kF4E2m1T2,
+                           T3 = nl ? kF4NlT3 : kF4E2m1T3;
+        uint32_t qw[2][4], sw[2][2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) qw[h][i] = ld32(p[h] + 16 + 16 * (4 * n + i) + 4 * t);
+            sw[h][0] = ld32(p[h] + 8 * n);       // groups 8n..8n + 3 (blocks 4n, 4n + 1)
+            sw[h][1] = ld32(p[h] + 8 * n + 4);   // groups 8n + 4..8n + 7 (blocks 4n + 2, 4n + 3)
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t lo[2], hi[2];
+            float2 sc[2];   // .x the low half's scale, .y the high half's
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint2 v = iq4_lookup(qw[h][i], T0, T1, T2, T3);
+                lo[h] = v.x;
+                hi[h] = v.y;
+                sc[h] = e4m3x2_float2(sw[h][i >> 1] >> (16 * (i & 1)));
+            }
+            int e0[4], e1[4];
+            mma_k16(e0, lo[0], lo[1], x.b0[i]);
+            mma_k16(e1, hi[0], hi[1], x.b1[i]);
+#pragma unroll
+            for (int q = 0; q < 4; ++q)
+                acc[q] = fmaf(x.d8[i][q & 1], fmaf(sc[q >> 1].y, (float) e1[q], sc[q >> 1].x * (float) e0[q]), acc[q]);
+        }
     } else if constexpr (TYPE == 8) {   // Q8_0: d, qs[32] per block; 2-byte aligned (the odd blocks' codes 4-byte)
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -369,9 +425,16 @@ __device__ __forceinline__ void half_sb_terms(float (&acc)[4], const uint8_t* co
 __device__ __forceinline__ float i8row_out(float v, const uint8_t* w, int n_out, size_t row_bytes, int row) {
     return __fmul_rn(v, __ldg(reinterpret_cast<const float*>(w + (size_t) n_out * row_bytes) + row));
 }
+// the F4 forms' (type): times the row's scale and 2^-E (the exact product), the scales past the n_out rows of row_bytes
+// codes padded to 256 bytes (f4row_codes_bytes: row_bytes is (n_in / 256) * kF4RowSbBytes)
+__device__ __forceinline__ float f4row_out(float v, const uint8_t* w, int n_out, size_t row_bytes, int row, int type) {
+    const size_t codes = ((size_t) n_out * row_bytes + 255u) & ~(size_t) 255u;
+    return __fmul_rn(v, __fmul_rn(__ldg(reinterpret_cast<const float*>(w + codes) + row), f4_pow2(type)));
+}
 template<int TYPE>
 __device__ __forceinline__ float dtc_out(float v, const uint8_t* w, int n_out, size_t row_bytes, int row) {
     if constexpr (TYPE == kNativeI8Row) return i8row_out(v, w, n_out, row_bytes, row);
+    else if constexpr (f4_type(TYPE)) return f4row_out(v, w, n_out, row_bytes, row, TYPE);
     else return v;
 }
 
@@ -638,6 +701,168 @@ __global__ void __launch_bounds__(256) dense_tc_tile_kernel(const uint8_t* __res
 #endif
 }
 
+// The F4 row forms' whole-tile kernel under --exp f4_dtc_opt: dense_tc_tile_block's tiles, warps and sums (so its bits) with
+// the opt bits: kF4OptEarly lets the dependents in at the grid dependency wait instead of at the last tile; kF4OptTail splits
+// the tiles left after the whole rounds into parts of 16 / split rows, split = opt >> 8 (the launch's f4_tail_split), dealt
+// round-robin, several a block where there are more parts than blocks (else dense_tc_tile_block's rule: a part a block at
+// most); kF4OptOneSlot stages one tile at a time (the launch takes it where one slot lets a second block on the SM and two do not:
+// the SM's two blocks then overlap each other's copies).  XRN > 0: each warp's XRN chunks' x fragments in registers across its
+// items (XRN = n_in / 1024), read once after the wait.  x is read with plain loads (x has no __restrict__), so no read of it
+// can move above the wait.
+enum : int { kF4OptEarly = 2, kF4OptTail = 4, kF4OptTwoCta = 8, kF4OptXr = 16, kF4OptAll = 30, kF4OptOneSlot = 32 };
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+template<int TYPE, int XRN>
+__device__ __forceinline__ void dense_tc_tile_f4_block(int blk, int nblk, uint8_t* smem, const uint8_t* __restrict__ w,
+                                                       const uint8_t* x, float* __restrict__ y, int n_in, int n_out,
+                                                       int ncols, int opt) {
+    static_assert(f4_type(TYPE), "the F4 row forms");
+    constexpr int SB = Fmt<TYPE>::SB, CB = 2 * SB;
+    uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
+    float* red = reinterpret_cast<float*>(smem + 128);   // [warp][row][column]
+    uint8_t* slots = smem + 128 + 8 * 16 * kMaxCols * 4;
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int hb = wp & 3, sbi = hb >> 1, n = hb & 1;
+    const int nchunk = n_in / 512, nb32 = n_in / 32;
+    const int row_bytes = (n_in / 256) * SB, tb = 16 * row_bytes;
+    const int nslot = (opt & kF4OptOneSlot) ? 1 : 2;
+    const int ntiles = (n_out + 15) / 16;
+    const int full = ntiles >= nblk ? ntiles / nblk : 0, left = ntiles - full * nblk;
+    int split = 1;
+    if (opt & kF4OptTail) split = (opt >> 8) & 31;   // the launch's choice (f4_tail_split)
+    else if (left > 0 && row_bytes % 16 == 0)
+        while (split < 16 && left * split * 2 <= nblk) split *= 2;
+    // the parts: the rows past the whole rounds, 16 / split at a time (a tile's rows, the last part to n_out), part p on
+    // block p % nblk
+    const int prow = 16 / split;
+    const int nparts = left > 0 ? (n_out - full * nblk * 16 + prow - 1) / prow : 0;
+    const int mine = full + (blk < nparts ? (nparts - 1 - blk) / nblk + 1 : 0);
+    auto item = [&](int i, int& tile, int& lo, int& rows) {
+        if (i < full) { tile = blk + i * nblk; lo = 0; rows = min(16, n_out - tile * 16); return; }
+        const int r0 = full * nblk * 16 + (blk + (i - full) * nblk) * prow;
+        tile = r0 >> 4; lo = r0 & 15; rows = min(prow, n_out - r0);
+    };
+    // item i into slot i % nslot by warp 0's first lane, its rows at their places in the tile
+    auto issue = [&](int i) {
+        int tile, lo, rows;
+        item(i, tile, lo, rows);
+        const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i % nslot) * tb);
+        const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot));
+        const uint32_t bytes = (uint32_t) ((rows * row_bytes + 15) & ~15);
+        if (lane == 0) {
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bytes) : "memory");
+            asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                         ::"r"(sb + (uint32_t) (lo * row_bytes)), "l"(w + (size_t) tile * tb + (size_t) lo * row_bytes),
+                         "r"(bytes), "r"(bb) : "memory");
+        }
+    };
+    // the x fragments of chunk c (pair_xfrag's values) with plain loads
+    auto load_x = [&](XFrag& xf, int c) {
+#pragma unroll
+        for (int k4 = 0; k4 < 4; ++k4) {
+            const int k = 16 * c + 4 * hb + k4;
+            xf.b0[k4] = xf.b1[k4] = 0;
+            if (g < ncols) {
+                const uint8_t* xb = x + ((size_t) g * nb32 + k) * kQ81;
+                xf.b0[k4] = *(reinterpret_cast<const unsigned int*>(xb + 4) + t);
+                xf.b1[k4] = *(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+            }
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int col = 2 * t + e;
+                xf.d8[k4][e] = col < ncols ? __low2float(*reinterpret_cast<const half2*>(x + ((size_t) col * nb32 + k) * kQ81))
+                                           : 0.0f;
+            }
+        }
+    };
+    if (wp == 0) {
+        if (lane == 0) {
+            for (int q = 0; q < nslot; ++q)
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
+            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        }
+        __syncwarp();
+        for (int i = 0; i < nslot && i < mine; ++i) issue(i);
+    }
+    __syncthreads();
+    pdl_wait();
+    if (opt & kF4OptEarly) pdl_launch_dependents();
+    XFrag xs[XRN > 0 ? XRN : 1];   // (XRN 0: xs[0] is the chunk's)
+    if constexpr (XRN > 0) {
+#pragma unroll
+        for (int j = 0; j < XRN; ++j)
+            if ((wp >> 2) + 2 * j < nchunk) load_x(xs[j], (wp >> 2) + 2 * j);
+    }
+    for (int i = 0; i < mine; ++i) {
+        int tile, lo, rows;
+        item(i, tile, lo, rows);
+        const int row0 = tile * 16;
+        {
+            uint32_t done = 0;
+            const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot)), par = (uint32_t) (i / nslot) & 1u;
+            do {
+                asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
+                             " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
+            } while (!done);
+        }
+        const uint8_t* slot = slots + (size_t) (i % nslot) * tb;
+        // the rows outside the item read the slot's stale bytes: finite or not, they are never stored
+        const uint8_t* rowA = slot + g * row_bytes + sbi * SB;
+        const uint8_t* rowB = slot + (g + 8) * row_bytes + sbi * SB;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if constexpr (XRN > 0) {
+#pragma unroll
+            for (int j = 0; j < XRN; ++j) {
+                const int c = (wp >> 2) + 2 * j;
+                if (c >= nchunk) break;
+                const uint8_t* const p[2] = {rowA + c * CB, rowB + c * CB};
+                half_sb_terms<TYPE>(acc, p, n, t, xs[j], 0u, 0u, 0u, 0u);
+            }
+        } else {
+            for (int c = wp >> 2; c < nchunk; c += 2) {
+                load_x(xs[0], c);
+                const uint8_t* const p[2] = {rowA + c * CB, rowB + c * CB};
+                half_sb_terms<TYPE>(acc, p, n, t, xs[0], 0u, 0u, 0u, 0u);
+            }
+        }
+        float* rw = red + wp * 16 * kMaxCols;
+        rw[g * kMaxCols + 2 * t] = acc[0];
+        rw[g * kMaxCols + 2 * t + 1] = acc[1];
+        rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
+        rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
+        if (!(opt & kF4OptEarly) && i == mine - 1) pdl_launch_dependents();
+        __syncthreads();   // the slot is read and the warp sums are in
+        if (wp == 0 && i + nslot < mine) {
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            issue(i + nslot);
+        }
+        if (tid < 16 * kMaxCols) {
+            const int row = tid / kMaxCols, col = tid % kMaxCols;
+            if (col < ncols && row >= lo && row < lo + rows) {
+                const float* rr = red + row * kMaxCols + col;
+                constexpr int WS = 16 * kMaxCols;   // one warp's sums
+                const float v = ((rr[0] + rr[4 * WS]) + (rr[WS] + rr[5 * WS])) +
+                                ((rr[2 * WS] + rr[6 * WS]) + (rr[3 * WS] + rr[7 * WS]));
+                y[(size_t) col * n_out + row0 + row] = dtc_out<TYPE>(v, w, n_out, row_bytes, row0 + row);
+            }
+        }
+        __syncthreads();   // the sums are read
+    }
+}
+#endif
+
+// one block an SM with the 4096-wide fragments in registers (their 64 registers beside the terms'), else two
+template<int TYPE, int XRN>
+__global__ void __launch_bounds__(256, XRN == 4 ? 1 : 2) dense_tc_tile_f4_kernel(const uint8_t* __restrict__ w, const uint8_t* x,
+                                                                                float* __restrict__ y, int n_in, int n_out,
+                                                                                int ncols, int opt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    extern __shared__ __align__(128) uint8_t smem[];
+    dense_tc_tile_f4_block<TYPE, XRN>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols, opt);
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
 // One tile per block (DEC_DTC2 & 2, where every tile has a block of its own): the 16 rows land by one bulk copy
 // each, issued before the grid dependency wait, and NW warps share its chunks: warp w takes half super-block
 // w % 4 of the chunks w / 4, w / 4 + NW / 4, ...  A row's sums: per half super-block the warp groups in order, then
@@ -772,18 +997,23 @@ struct PairMat {
     float* y;
     int type, n_out;
 };
-__host__ __device__ constexpr int sb_bytes(int type) {
+// a super-block's bytes of the types before the F4 row forms: the lookup the kernels of those types keep as it was
+__host__ __device__ constexpr int sb_bytes_base(int type) {
     return type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : type == 21 ? 110 : type == 8 ? 272 :
            type == kNativeI8Row ? 256 : 136;
 }
+// and of the F4 row forms (the host's sizes, the mid chain's geometry, the F4 instances)
+__host__ __device__ constexpr int sb_bytes(int type) { return f4_type(type) ? (int) kF4RowSbBytes : sb_bytes_base(type); }
 // with Q3_K, Q2_0 and Q8_0 (dense_tc_pair_kernel's LQ build)
 __host__ __device__ constexpr int sb_bytes_lq(int type) {
     return type == 11 ? 110 : type == 42 ? 72 : type == 8 ? 272 : sb_bytes(type);
 }
-template<bool LQ>
+// the pair kernel's build's lookup: the F4 build's with the F4 row forms, the others' as they were
+template<bool LQ, bool F4 = false>
 __host__ __device__ constexpr int pair_sb(int type) {
-    if constexpr (LQ) return sb_bytes_lq(type);
-    else return sb_bytes(type);
+    if constexpr (F4) return sb_bytes_lq(type);
+    else if constexpr (LQ) return type == 11 ? 110 : type == 42 ? 72 : type == 8 ? 272 : sb_bytes_base(type);
+    else return sb_bytes_base(type);
 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 template<int TYPE>
@@ -868,10 +1098,13 @@ __device__ __forceinline__ void pair_terms_xr(float (&acc)[4], const uint8_t* ro
 
 // block blk of nblk (256 threads); smem: 128 + 4096 (DB: 8192) + 2048 (IQ3_S grid) + 2 slots of the larger tile.  XR:
 // the x fragments in registers (n_in <= 3072); DB: two warp-sum buffers, one barrier per tile less; LQ: Q3_K and Q2_0
-// tiles too (a build of their own, so the other formats' kernels stay as they were)
-template<bool XR, bool DB, bool LQ>
+// tiles too (a build of their own, so the other formats' kernels stay as they were); F4 (with LQ, for its tile bytes and
+// row-scale epilogue): the F4 row forms and the int8-row form only (f4_pair_types), again a build of its own so the LQ
+// kernels stay as they were
+template<bool XR, bool DB, bool LQ, bool F4 = false>
 __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* smem, PairMat m0, PairMat m1,
                                                     const uint8_t* __restrict__ x, int n_in, int ncols) {
+    static_assert(!F4 || LQ, "the F4 build takes the LQ build's tile bytes and int8-row epilogue");
     uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
     constexpr int RB = (DB ? 2 : 1) * 8 * 16 * kMaxCols * 4;
     float* red0 = reinterpret_cast<float*>(smem + 128);   // [buffer][warp][row][column]
@@ -881,7 +1114,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
     const int hb = wp & 3, n = hb & 1;
     const int nchunk = n_in / 512, nb32 = n_in / 32;
     const int nt0 = (m0.n_out + 15) / 16, ntiles = nt0 + (m1.n_out + 15) / 16;
-    const int tb0 = 16 * (n_in / 256) * pair_sb<LQ>(m0.type), tb1 = 16 * (n_in / 256) * pair_sb<LQ>(m1.type);
+    const int tb0 = 16 * (n_in / 256) * pair_sb<LQ, F4>(m0.type), tb1 = 16 * (n_in / 256) * pair_sb<LQ, F4>(m1.type);
     const int slot_bytes = tb0 > tb1 ? tb0 : tb1;
     const int mine = blk < ntiles ? (ntiles - 1 - blk) / nblk + 1 : 0;
     if (m0.type == 21 || m1.type == 21)
@@ -891,7 +1124,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         const bool second = tile >= nt0;
         const PairMat& m = second ? m1 : m0;
         const int lt = second ? tile - nt0 : tile;
-        const int row_bytes = (n_in / 256) * pair_sb<LQ>(m.type);
+        const int row_bytes = (n_in / 256) * pair_sb<LQ, F4>(m.type);
         const int rows = min(16, m.n_out - lt * 16);
         const uint32_t bytes = (uint32_t) ((rows * row_bytes + 15) & ~15);
         const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i & 1) * slot_bytes);
@@ -919,7 +1152,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         const bool second = tile >= nt0;
         const PairMat& m = second ? m1 : m0;
         const int row0 = (second ? tile - nt0 : tile) * 16;
-        const int row_bytes = (n_in / 256) * pair_sb<LQ>(m.type);
+        const int row_bytes = (n_in / 256) * pair_sb<LQ, F4>(m.type);
         {
             uint32_t done = 0;
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1)), par = (uint32_t) (i >> 1) & 1u;
@@ -932,7 +1165,19 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         const uint8_t* rowA = slot + g * row_bytes;
         const uint8_t* rowB = slot + (g + 8) * row_bytes;
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if constexpr (XR && LQ) {
+        if constexpr (XR && F4) {   // (f4_pair_types: the F4 forms and the int8-row form)
+            switch (m.type) {
+                case kNativeF4Row: pair_terms_xr<kNativeF4Row>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
+                case kNativeF4RowNL: pair_terms_xr<kNativeF4RowNL>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
+                default: pair_terms_xr<kNativeI8Row>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
+            }
+        } else if constexpr (F4) {
+            switch (m.type) {
+                case kNativeF4Row: pair_terms<kNativeF4Row>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
+                case kNativeF4RowNL: pair_terms<kNativeF4RowNL>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
+                default: pair_terms<kNativeI8Row>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
+            }
+        } else if constexpr (XR && LQ) {
             switch (m.type) {
                 case 12: pair_terms_xr<12>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
                 case 13: pair_terms_xr<13>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
@@ -993,7 +1238,9 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
                 const float v = ((rr[0] + rr[4 * WS]) + (rr[WS] + rr[5 * WS])) +
                                 ((rr[2 * WS] + rr[6 * WS]) + (rr[3 * WS] + rr[7 * WS]));
                 m.y[(size_t) col * m.n_out + row0 + row] =
-                    LQ && m.type == kNativeI8Row ? i8row_out(v, m.w, m.n_out, row_bytes, row0 + row) : v;
+                    LQ && m.type == kNativeI8Row ? i8row_out(v, m.w, m.n_out, row_bytes, row0 + row)
+                    : F4 && f4_type(m.type)      ? f4row_out(v, m.w, m.n_out, row_bytes, row0 + row, m.type)
+                                                 : v;
             }
         }
         if (!DB) __syncthreads();   // the sums are read (DB: the next tile writes the other buffer)
@@ -1001,12 +1248,12 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
 }
 #endif
 
-template<bool XR, bool DB, bool LQ>
+template<bool XR, bool DB, bool LQ, bool F4 = false>
 __global__ void __launch_bounds__(256) dense_tc_pair_kernel(PairMat m0, PairMat m1, const uint8_t* __restrict__ x,
                                                             int n_in, int ncols) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
-    dense_tc_pair_block<XR, DB, LQ>((int) blockIdx.x, (int) gridDim.x, smem, m0, m1, x, n_in, ncols);
+    dense_tc_pair_block<XR, DB, LQ, F4>((int) blockIdx.x, (int) gridDim.x, smem, m0, m1, x, n_in, ncols);
 #elif defined(__CUDA_ARCH__)
     __trap();
 #endif
@@ -1385,6 +1632,66 @@ void launch_tile(const void* w, const void* x, float* y, int n_in, int n_out, in
                (const uint8_t*) x, y, n_in, n_out, ncols, rs);
 }
 
+// --exp f4_dtc_opt: dense_tc_tile_f4_kernel for the F4 forms' whole-tile layout (the same bits): 1 all of it, else the kF4Opt*
+// bits (2 early dependents, 4 the tail split, 8 two blocks an SM, 16 x fragments in registers).  Read at every call (a bench or a
+// test switches it between calls; a graph keeps what its capture read).
+static int f4_dtc_opt() {
+    const int v = (int) basalt::core::exp_flag("f4_dtc_opt", 0);
+    return v == 1 ? (int) kF4OptAll : v & (int) kF4OptAll;
+}
+// kF4OptTail's split: the power of two up to 16 whose parts, dealt round-robin over `grid` blocks, give the least cost of the
+// busiest block (block 0), a block's cost being its items times alpha plus its rows' share of a tile times 1 - alpha.  alpha
+// (--exp f4_dtc_tail_alpha, 0.1) is the part of a tile's time that does not shrink with its rows: a part still runs the whole
+// tile's mma and x loads.  Splitting only into a part a block or two (dense_tc_tile_block's rule, or one more halving) leaves the
+// busiest block as many rows as a whole extra tile, so the choice is between that and finer parts.
+static int f4_tail_split(int n_out, int grid) {
+    const double alpha = std::min(1.0, std::max(0.0, basalt::core::exp_flag("f4_dtc_tail_alpha", 0.1)));
+    const int ntiles = (n_out + 15) / 16, full = ntiles >= grid ? ntiles / grid : 0, left = ntiles - full * grid;
+    if (left <= 0) return 1;
+    int best = 1;
+    double best_cost = 0.0;
+    for (int split = 1; split <= 16; split *= 2) {
+        const int prow = 16 / split, nparts = (n_out - full * grid * 16 + prow - 1) / prow, most = (nparts + grid - 1) / grid;
+        const double cost = (full + most) * alpha + (full * 16 + most * prow) / 16.0 * (1.0 - alpha);
+        if (split == 1 || cost < best_cost - 1e-9) {
+            best = split;
+            best_cost = cost;
+        }
+    }
+    return best;
+}
+
+template<int TYPE, int XRN>
+void launch_tile_f4(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, int opt, cudaStream_t s) {
+    void (*const kern)(const uint8_t*, const uint8_t*, float*, int, int, int, int) = dense_tc_tile_f4_kernel<TYPE, XRN>;
+    static std::atomic<bool> attr[64];
+    const int dev = opt_in_device("dense_tc_tile_f4");
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        opt_in_check(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024), "dense_tc_tile_f4");
+        attr[dev].store(true, std::memory_order_release);
+    }
+    const int row_bytes = (n_in / 256) * Fmt<TYPE>::SB;
+    auto bytes = [&](int ns) { return 128 + 8 * 16 * kMaxCols * 4 + ns * 16 * row_bytes; };
+    // two slots; one where that lets a second block on the SM and two slots do not (kF4OptTwoCta)
+    int nslot = 2, occ = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kern, 256, (size_t) bytes(2));
+    if ((opt & kF4OptTwoCta) && occ < 2) {
+        int occ1 = 0;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ1, kern, 256, (size_t) bytes(1));
+        if (occ1 > occ) {
+            nslot = 1;
+            occ = occ1;
+        }
+    }
+    if (occ < 1) occ = 1;
+    const int ntiles = (n_out + 15) / 16;
+    const int grid = ntiles < occ * sm_count() ? ntiles : occ * sm_count();
+    const int kopt = (opt & (kF4OptEarly | kF4OptTail)) | (nslot == 1 ? (int) kF4OptOneSlot : 0) |
+                     ((opt & kF4OptTail) ? f4_tail_split(n_out, grid) << 8 : 0);
+    launch_pdl(kern, dim3((unsigned) grid), dim3(256), (size_t) bytes(nslot), s, (const uint8_t*) w, (const uint8_t*) x, y,
+               n_in, n_out, ncols, kopt);
+}
+
 // the one-tile path takes the shape: a tile per SM of the planning card (core::plan_sms), so a later stage on a smaller
 // card takes the main card's path (the two paths round differently)
 template<int TYPE>
@@ -1443,6 +1750,21 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
         else if (l == DenseTcLayout::split2) launch_s<TYPE, 3, 1, 2>(w, x, y, n_in, n_out, ncols, s);
         else launch_s<TYPE, 3, 1, 1>(w, x, y, n_in, n_out, ncols, s);
     }
+}
+
+// the F4 row forms: launch<TYPE>, or under --exp f4_dtc_opt the whole-tile layout's variant (the same bits).  The x fragments
+// in registers (kF4OptXr): at n_in 2048 beside a second block an SM, at 4096 only with the SM's registers to one block
+template<int TYPE>
+void launch_f4(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+    const int opt = f4_dtc_opt();
+    if (opt == 0 || layout_of<TYPE>(w, n_in, n_out) != DenseTcLayout::tile) {
+        launch<TYPE>(w, x, y, n_in, n_out, ncols, s);
+        return;
+    }
+    const bool two = (opt & kF4OptTwoCta) != 0, xr = (opt & kF4OptXr) != 0;
+    if (xr && n_in == 2048) launch_tile_f4<TYPE, 2>(w, x, y, n_in, n_out, ncols, opt, s);
+    else if (xr && n_in == 4096 && !two) launch_tile_f4<TYPE, 4>(w, x, y, n_in, n_out, ncols, opt, s);
+    else launch_tile_f4<TYPE, 0>(w, x, y, n_in, n_out, ncols, opt, s);
 }
 
 // the wide int8-row launch (dense_tc_wide_nb_kernel) of one matrix (m1.n_out 0) or a pair; the tree as the shape takes
@@ -1510,7 +1832,7 @@ void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out
 
 bool dense_tc_supported(int t, int n_in) noexcept {
     return n_in > 0 && n_in % 512 == 0 &&
-           (t == 12 || t == 13 || t == 14 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row);
+           (t == 12 || t == 13 || t == 14 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row || f4_type(t));
 }
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
@@ -1519,7 +1841,7 @@ bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
 }
 
 bool dense_tc_type_on(int t) noexcept {
-    if (t == kNativeI8Row) return true;
+    if (t == kNativeI8Row || f4_type(t)) return true;   // (no native_mmvq kernel for the F4 forms: dense_tc is theirs)
     constexpr int m = 255;   // Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, Q3_K, Q2_0, Q8_0
     return (m & (t == 12 ? 1 : t == 13 ? 2 : t == 14 ? 4 : t == 23 ? 8 : t == 21 ? 16 : t == 11 ? 32 : t == 42 ? 64 : t == 8 ? 128 : 0)) != 0;
 }
@@ -1534,6 +1856,8 @@ DenseTcLayout dense_tc_layout(int type, int n_in, int n_out, const void* w) noex
         case 11: return layout_of<11>(w, n_in, n_out);
         case 42: return layout_of<42>(w, n_in, n_out);
         case 8: return layout_of<8>(w, n_in, n_out);
+        case kNativeF4Row: return layout_of<kNativeF4Row>(w, n_in, n_out);
+        case kNativeF4RowNL: return layout_of<kNativeF4RowNL>(w, n_in, n_out);
         default: return layout_of<23>(w, n_in, n_out);
     }
 }
@@ -1554,6 +1878,8 @@ static void dense_tc_tile(int type, const void* w, const void* x, float* y, int 
         case 42: launch<42>(w, x, y, n_in, n_out, ncols, s); break;
         case 8: launch<8>(w, x, y, n_in, n_out, ncols, s); break;
         case kNativeI8Row: launch<kNativeI8Row>(w, x, y, n_in, n_out, ncols, s); break;
+        case kNativeF4Row: launch_f4<kNativeF4Row>(w, x, y, n_in, n_out, ncols, s); break;
+        case kNativeF4RowNL: launch_f4<kNativeF4RowNL>(w, x, y, n_in, n_out, ncols, s); break;
         default: launch<23>(w, x, y, n_in, n_out, ncols, s); break;
     }
     const cudaError_t e = cudaGetLastError();
@@ -1586,11 +1912,22 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
                       std::min(kMaxCols, ncols - c0), stream);
 }
 
+// the types of the pair kernel's F4 build: a pair with an F4 form takes it, its other matrix an F4 form or the int8-row form
+static bool f4_pair_types(int t0, int t1) {
+    auto ok = [](int t) { return f4_type(t) || t == kNativeI8Row; };
+    return ok(t0) && ok(t1);
+}
+
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
     auto ok = [&](int t) {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
     };
-    if (!ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
+    if (f4_type(t0) || f4_type(t1)) {
+        if (!f4_pair_types(t0, t1)) return false;
+    } else if (!ok(t0) || !ok(t1)) {
+        return false;
+    }
+    if (n_in <= 0 || n_in % 512 != 0) return false;
     const int tb = 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
     return 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * tb <= 99 * 1024;
 }
@@ -1619,15 +1956,31 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
     }
     auto lq_type = [](int t) { return t == 11 || t == 42 || t == 8 || t == kNativeI8Row; };
     const bool lq = lq_type(t0) || lq_type(t1);
+    // the F4 row forms: the pair kernel's F4 build (the row scales' epilogue), opted in on its first use only
+    const bool f4 = f4_type(t0) || f4_type(t1);
+    if (f4) {
+        static std::atomic<bool> attr_f4[64];
+        if (!attr_f4[dev].load(std::memory_order_acquire)) {
+            void (*const f4_kernels[])(PairMat, PairMat, const uint8_t*, int, int) = {
+                dense_tc_pair_kernel<false, false, true, true>, dense_tc_pair_kernel<true, false, true, true>,
+                dense_tc_pair_kernel<true, true, true, true>};
+            for (auto k : f4_kernels)
+                opt_in_check(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024),
+                             "dense_tc_pair");
+            attr_f4[dev].store(true, std::memory_order_release);
+        }
+    }
     // each warp's x fragments in registers across its tiles, and two warp-sum buffers where the block is alone on its
     // SM either way
     const bool xr = (g_pair & 2) && n_in <= 3072;
-    auto kern = lq ? (xr ? dense_tc_pair_kernel<true, false, true> : dense_tc_pair_kernel<false, false, true>)
+    auto kern = f4 ? (xr ? dense_tc_pair_kernel<true, false, true, true> : dense_tc_pair_kernel<false, false, true, true>)
+              : lq ? (xr ? dense_tc_pair_kernel<true, false, true> : dense_tc_pair_kernel<false, false, true>)
                    : (xr ? dense_tc_pair_kernel<true, false, false> : dense_tc_pair_kernel<false, false, false>);
     int occ = 0;
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kern, 256, smem);
     if (xr && (g_pair & 4) && occ == 1 && smem + 4096 <= 99 * 1024) {
-        kern = lq ? dense_tc_pair_kernel<true, true, true> : dense_tc_pair_kernel<true, true, false>;
+        kern = f4 ? dense_tc_pair_kernel<true, true, true, true>
+             : lq ? dense_tc_pair_kernel<true, true, true> : dense_tc_pair_kernel<true, true, false>;
         smem += 4096;
     }
     if (occ < 1) occ = 1;

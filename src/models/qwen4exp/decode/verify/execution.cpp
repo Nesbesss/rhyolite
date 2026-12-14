@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/wait_abort.hpp"
@@ -110,10 +111,18 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     const QsaShapes s = shapes_of(g);
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
+    const bool use_tree = tree_spec_on_ && tree_spec_.n_nodes == T && T > 1 && T <= 8;
+    h_tree_[0] = use_tree ? 1 : 0;
+    h_tree_[1] = (int32_t) pos0;
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
+        if (use_tree) {
+            h_tree_[2 + t] = tree_spec_.parent[t];
+            h_tree_[10 + t] = tree_spec_.depth[t];
+            h_tree_[18 + t] = (int32_t) tree_spec_.mask[t];
+        }
         qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
-        const int32_t rope_pos = (int32_t) (pos0 + t) + solo_rope_off_;
+        const int32_t rope_pos = (int32_t) (pos0 + (use_tree ? tree_spec_.depth[t] : t)) + solo_rope_off_;
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_pos;
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
@@ -203,12 +212,24 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     fl_.ple_rows.resize((size_t) kVerifyMaxT * PLE_N_HEADS);
     uint32_t* const ple_rows = fl_.ple_rows.data();
+    const bool use_tree = tree_spec_on_ && tree_spec_.n_nodes == T && T > 1 && T <= 8;
     if (do_ple) {
-        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-        for (int t = 0; t < T; ++t) {
-            ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
-            prev[0] = prev[1];
-            prev[1] = tokens[t];
+        if (use_tree) {
+            for (int t = 0; t < T; ++t) {
+                const int p1 = tree_spec_.parent[t];
+                const int p2 = p1 >= 0 ? tree_spec_.parent[p1] : -1;
+                int32_t prev[2];
+                prev[1] = p1 >= 0 ? tokens[p1] : ss.ple_prev[1];
+                prev[0] = p2 >= 0 ? tokens[p2] : (p1 >= 0 ? ss.ple_prev[1] : ss.ple_prev[0]);
+                ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
+            }
+        } else {
+            int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+            for (int t = 0; t < T; ++t) {
+                ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
+                prev[0] = prev[1];
+                prev[1] = tokens[t];
+            }
         }
         ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
     }
@@ -267,13 +288,24 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     // the sampled rows' kept lists; the wide path keeps none
     top_valid_ = head_sampling_ && sampled && le_ >= g.n_layers &&
                  sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
+    // a multi-child draft tree's window: each drawn row tests every child its node drew (set_tree_children)
+    const bool children = drawn && tree_child_on_ && T <= 8;
+    tree_child_on_ = false;
     if (probe || drawn) {
-        for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
+        if (use_tree && tree_spec_.primary_tok != nullptr) {
+            for (int t = 0; t < T; ++t) h_q_[t] = tree_spec_.primary_tok[t];
+        } else {
+            for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
+        }
+        if (children)
+            for (int i = 0; i < 8 * kSpecInferMaxChildren; ++i)
+                h_tchild_[i] = i < T * kSpecInferMaxChildren ? tree_child_spec_[(size_t) i] : -1;
         std::atomic_thread_fence(std::memory_order_seq_cst);
     }
     if (early_sample) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
+        if (use_tree) sp.row_offsets = tree_ + 10;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
         if (drawn) {
             sp.drafts = m_q_;
@@ -285,6 +317,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             sp.q_n = 0;
             sp.n_drawn = 0;
         }
+        sp.tree_children = children ? m_tchild_ : nullptr;
+        sp.tree_max_children = children ? kSpecInferMaxChildren : 0;
         if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err)) {
             release_gpu_waits(5000);
             (void) peer_released();
@@ -293,6 +327,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
+    tree_spec_on_ = false;
     (void) cudaStreamQuery(cs_);
     if (taps_hook_) {
         const std::function<void()> f = std::move(taps_hook_);
@@ -310,6 +345,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.biased = biased;
     fl_.early_sample = early_sample;
     fl_.probe = probe;
+    fl_.children = children;
     if (ar_on()) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
@@ -582,6 +618,8 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
             sp.q_n = 0;
             sp.n_drawn = 0;
         }
+        sp.tree_children = drawn && fl_.children ? m_tchild_ : nullptr;
+        sp.tree_max_children = drawn && fl_.children ? kSpecInferMaxChildren : 0;
         if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err))
             return false;
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
@@ -632,6 +670,56 @@ void Verifier::publish_plan(void* ctx) {
     Verifier* v = (Verifier*) ctx;
     basalt::platform::store_fence();
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
+}
+
+bool Verifier::compact_tree_path(const int* path, int L, const int32_t* tokens_path, float* dflash_taps, int64_t tap_ld,
+                                 std::string& err) {
+    using namespace basalt::kernels;
+    if (L < 1 || L > last_t_ || L > 8) { err = "verify: compact_tree_path length out of range"; return false; }
+    for (int k = 0; k < L; ++k) last_tokens_[k] = tokens_path[k];
+    bool need_compact = false;
+    for (int k = 1; k < L; ++k) need_compact = need_compact || (path[k] != k);
+    if (!need_compact) return true;
+    const OnDevice on_device(device_);
+    const ModelGeometry& g = *g_;
+    const SessionState& ss = *ss_;
+    TreePath tp{};
+    tp.len = L;
+    for (int k = 0; k < L; ++k) tp.idx[k] = path[k];
+    compact_tree_rec(dflash_taps, (int) tap_ld, h_L_, qkv_L_, gate_L_, beta_L_, (int) g.n_gdn_layers(),
+                     (int) max_t_, (int) g.ssm_conv_channels, (int) g.ssm_v_heads, tp, cs_);
+    QsaTreeCompactPlan qp{};
+    const int nQ = (int) g.n_qsa_layers();
+    if (nQ > QsaTreeCompactPlan::kMaxLayers) { err = "verify: compact_tree_path QSA layers exceeded"; return false; }
+    qp.n_layers = nQ;
+    qp.n_kv_heads = (int) g.n_head_kv;
+    qp.page_size = (int) shapes_of(g).page_size;
+    qp.head_dim = (int) g.head_dim;
+    qp.q8_group = 64;
+    qp.q4_row_bytes = (int) ((g.head_dim / 32) * 18);
+    qp.pos0 = last_pos0_;
+    qp.idx_raw_L = idx_raw_L_;
+    qp.idx_mt = (int) max_t_;
+    qp.idx_dim = (int) g.idx_key_dim;
+    qp.pos_k = pos_ + (size_t) max_t_ * g.n_head;
+    qp.hist_snap = ss.ple.ready() && ple_stage() ? hist_snap_ : nullptr;
+    qp.hist_floats = (int64_t) NG_HIST * ple_hc_dim();
+    qp.len = L;
+    for (int k = 0; k < L; ++k) qp.path[k] = path[k];
+    for (int qi = 0; qi < nQ; ++qi) {
+        const QsaState& st = ss.qsa_states[qi];
+        qp.page_table[qi] = st.page_table;
+        if (st.kv_int8) {
+            qp.k_q[qi] = st.k_q; qp.v_q[qi] = st.v_q;
+            qp.k_scale[qi] = st.k_scale; qp.v_scale[qi] = st.v_scale;
+        } else if (st.kv_q4) {
+            qp.k_q4[qi] = st.k_q4; qp.v_q4[qi] = st.v_q4;
+        } else {
+            qp.k_pool[qi] = st.k_pool; qp.v_pool[qi] = st.v_pool;
+        }
+    }
+    qsa_compact_tree(qp, cs_);
+    return true;
 }
 
 }  // namespace basalt::core

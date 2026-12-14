@@ -25,8 +25,10 @@
 
 #include "basalt/kernels/q8_mma.hpp"
 
+#include "basalt/core/draft_cum.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -34,6 +36,7 @@
 #include <algorithm>
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -100,8 +103,17 @@ public:
     /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps), and work
     /// queued on `s` from now on waits for it.  The window's rejected rows land at positions the next draft's block
     /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
-    /// knows how many it keeps.
+    /// knows how many it keeps.  A window of up to kCommitGraphRows rows is one captured graph a session and width
+    /// (its second use on; --exp dflash_commit_graph=0: the kernels launched one by one): the same kernels on the same
+    /// rows, the positions read from mapped memory by a kernel, so nothing of it waits on the card's copy engine.
+    /// The caller syncs `s` before its next commit_after (a window's end does): the graph reads its positions as it runs.
+    /// A width's graph is made by build_commit_graphs, never inside commit_after: that runs while the window does.
     bool commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// Captures the commit graphs of the widths commit_after has warmed (their first use ran the kernels one by one).
+    /// Called between windows, once the last one has ended: an instantiation may wait for the card, and a running
+    /// window waits on the host (its CPU experts, its flags) through the thread that would be inside it.
+    void build_commit_graphs();
+    static constexpr int kCommitGraphRows = 8;
     /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
@@ -127,7 +139,35 @@ public:
     int q_n() const { return c_.top_k; }
     /// True iff session `sess` holds a valid sampled proposal whose drafted tokens match `drafts[0..n)`.
     bool q_matches(int sess, const int32_t* drafts, int n) const;
+    /// True iff session `sess`'s proposal rows are a multi-child tree's: its drafts are tested by the tree's lists of
+    /// children (tree_children) or not at all - one draft a row would leave out children the nodes drew.
+    bool q_multi(int sess) const {
+        return sess >= 0 && (size_t) sess < drawn_multi_.size() && drawn_multi_[(size_t) sess] != 0;
+    }
     void clear_q(int sess);
+    /// True iff session `sess` holds a valid speculative DraftTree from the last solo `take()`.
+    bool has_tree(int sess) const { return tree_valid_ && tree_sess_ == sess && tree_snap_.n_nodes > 1; }
+    const kernels::DraftTree& tree() const { return tree_snap_; }
+    const int32_t* tree_primary_tok() const { return tree_prim_; }
+    /// The tree's drawn children, [8][kernels::kSpecInferMaxChildren]: node u's draws in order, -1 after them (the
+    /// last may have no tree node; SamplerParams::tree_children).  tree_max_children() is their row width when the
+    /// tree is a multi-child one (a sampled draft under --exp dflash_specinfer, the default), 0 for a one-draft tree.
+    const int32_t* tree_children() const { return tree_child_; }
+    int tree_max_children() const { return tree_multi_ ? kernels::kSpecInferMaxChildren : 0; }
+    void clear_tree() { tree_valid_ = false; tree_multi_ = false; tree_sess_ = -1; tree_snap_.n_nodes = 0; }
+    /// --exp dflash_tree_cal: how the tree's growth rule prices a node (kernels::TreeCal, read on the device, so the
+    /// captured draft graphs stay as they are).  0: the tree kernel's built-in table and dflash_tree_th.  1: the
+    /// measured cost of a row over a one-row round (--exp dflash_tree_alpha) and the table recalibrated on verified
+    /// windows.  2: both learned from this run's windows, starting from 1's: the round times by rows (note_window) and
+    /// the first children verification kept (observe_tree).
+    int tree_cal() const { return tree_cal_; }
+    /// The start of a solo window of T rows at `pos` for session `sess`: the time since the window before it of that
+    /// session (when this one follows it) prices that one's rows and its draft (tree_cal 2).
+    void note_window(int sess, int T, int64_t pos);
+    /// The window that verified the last take()'s tree `t` (tree()'s snapshot), its nodes 0 .. rows - 1 as its rows:
+    /// path[0 .. L) the nodes kept, the root first.  Every kept node with a child in the window tested its first child,
+    /// kept when the path goes on through it (tree_cal 2 learns the table from them).
+    void observe_tree(const kernels::DraftTree& t, const int* path, int L, int rows);
     /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
     /// from anchor[i] at pos[i] takes rows [i * block, +block) of its pass's projections, its own rings in the attention.
     /// Every pass's drafts land in their own part of pinned memory, read by `take_batch` once `s` has run: the host
@@ -196,8 +236,57 @@ private:
     cudaStream_t own_ = nullptr;   // lane 1's stream
     cudaStream_t early_ = nullptr;   // commit_after's
     cudaEvent_t early_done_ = nullptr;
+    /// commit's kernels over tap rows [row0, row0 + n) of `ln` on `s`, their positions in ln.pos3 by then: the rings'
+    /// first cell is `pos`, or the word at `cell0_dev` when given (a captured graph's: the same cell for a position
+    /// that fits an int32).
+    void commit_rows(Lane& ln, int sess, int row0, int n, int64_t pos, const int32_t* cell0_dev, cudaStream_t s) const;
+    /// commit_after's graph for (sess, n) on early_: `launched` when it went out, else the caller commits kernel by kernel.
+    bool commit_graph(int sess, int n, int64_t pos, bool& launched, std::string& err);
+    int32_t* h_cpos_ = nullptr;   // mapped pinned [kCommitGraphRows][3]: the commit graphs' positions (one window at a time)
+    int32_t* m_cpos_ = nullptr;   // its device alias
+    std::vector<cudaGraphExec_t> cm_exec_;   // [session][n - 1]
+    std::vector<uint8_t> cm_gstate_;         // 0=cold, 1=warmed, 2=captured, 3=disabled
+    bool cm_pending_ = false;                // a width is warmed, its graph not yet built (build_commit_graphs)
     cudaEvent_t take_ev_ = nullptr;   // recorded right after solo draft D2H so take() does not wait on later copies on `s`
     void* act_ = nullptr;
+    /// --exp dflash_layer_fuse: a sublayer's convolution add and the norm after it in one launch (conv_add_norm), and a
+    /// solo draft's inputs read by one kernel from mapped memory in place of its three copies (no copy-engine nodes in
+    /// the draft graph).  The same bits either way.
+    bool layer_fuse_ = false;
+    /// dyn_conv2_add of a sublayer's output y (rows [T][n_embd]) into x_ with its finishing half (dyn2, base2), then the
+    /// RMS norm (w) of rows norm_row0 .. T - 1 of x_ into act_ and xn_ (from their row 0): one launch under layer_fuse_,
+    /// else dyn_conv2_add and norm_pack.
+    void conv_add_norm(const float* y, const float* dyn2, const float* base2, int T, const kernels::WindowSegs& segs,
+                       const float* w, int norm_row0, cudaStream_t s) const;
+    int32_t* m_meta_ = nullptr;                       // device alias of h_meta_ (mapped)
+    kernels::CandidateDrawDyn* m_draw_ = nullptr;     // device alias of h_draw_ (mapped)
+    // tree_cal(): the calibration the device holds (d_cal_, written from the mapped staging h_cal_ by a kernel before a
+    // draft, never inside one), the one it should hold (cal_now_), and what tree_cal 2 learns it from
+    int tree_cal_ = 0;
+    kernels::TreeCal* h_cal_ = nullptr;   // mapped pinned
+    kernels::TreeCal* m_cal_ = nullptr;   // its device alias
+    kernels::TreeCal* d_cal_ = nullptr;   // device: candidate_tree16's
+    kernels::TreeCal cal_now_{};
+    bool cal_dirty_ = false;              // cal_now_ is not on the device yet
+    bool cal_inflight_ = false;           // the staging is read by a copy that may not have run (until the next sync_take)
+    int cal_windows_ = 0;
+    float* h_tbest_ = nullptr;            // mapped pinned [8]: each node's top-1 share (tree_cal 2)
+    float* d_tbest_ = nullptr;            // its device alias
+    struct CalTree {                      // take()'s tree as tree_cal 2 reads it once the window has verified it
+        int32_t tok[8] = {}, par[8] = {};
+        float best[8] = {};
+        int n = 0;
+        bool drawn = false, valid = false;
+    };
+    CalTree cal_tree_{};
+    double cal_ok_[2][kernels::kTreeCalBins] = {}, cal_n_[2][kernels::kTreeCalBins] = {};   // decayed first-child tests
+    DraftRuleAdapt cal_cost_{};           // round ms by window rows
+    int cal_sess_ = -1, cal_T_ = 0;
+    int64_t cal_pos_ = -1;
+    std::chrono::steady_clock::time_point cal_t0_{};
+    void cal_refresh(bool force);
+    double cal_alpha() const;             // the measured c1 / c0, or -1 before two sizes are measured
+    void cal_publish(cudaStream_t s);
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
     float *x_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *tmp_ = nullptr;
@@ -227,12 +316,26 @@ private:
     float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
     float* h_conf_ = nullptr;
+    kernels::DraftTree* h_tree_ = nullptr;            // mapped pinned: solo speculative DraftTree output
+    kernels::DraftTree* d_tree_ = nullptr;            // device alias of h_tree_
+    int32_t* h_prim_ = nullptr;                       // mapped pinned [8]: per-node primary drawn child token (-1 = leaf)
+    int32_t* d_prim_ = nullptr;                       // device alias of h_prim_
+    int32_t* h_tchild_ = nullptr;                     // mapped pinned [8][kSpecInferMaxChildren]: per-node drawn children
+    int32_t* d_tchild_ = nullptr;                     // device alias of h_tchild_
+    kernels::DraftTree tree_snap_{};
+    int32_t tree_prim_[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int32_t tree_child_[8 * kernels::kSpecInferMaxChildren] = {};   // take()'s copy of h_tchild_
+    bool tree_multi_ = false;                         // tree_child_ lists a multi-child tree's draws (its root has one)
+    bool tree_valid_ = false;
+    bool last_draft_tree_ = false;
+    int tree_sess_ = -1;
     int32_t* q_ids_ = nullptr;                        // device [sessions][block - 1][top_k]
     float* q_p_ = nullptr;                            // device [sessions][block - 1][top_k]
     kernels::CandidateDrawDyn* d_draw_ = nullptr;     // device [sessions]
     kernels::CandidateDrawDyn* h_draw_ = nullptr;     // pinned [sessions]
     std::vector<uint8_t> drawn_valid_;                // per session: last solo draft was sampled and q_ids_/q_p_ match
     std::vector<int> drawn_n_;                        // per session: valid count of drawn drafts
+    std::vector<uint8_t> drawn_multi_;                // per session: those drafts are a multi-child tree's nodes
     std::vector<int32_t> drawn_ids_host_;             // [sessions][block - 1]
     int last_draft_sess_ = -1;
     bool last_draft_sampled_ = false;
@@ -241,7 +344,7 @@ private:
     bool batch_synced_ = true;
     std::vector<cudaGraphExec_t> df_exec_;   // captured solo draft graph per session
     std::vector<uint8_t> df_gstate_;         // 0=cold, 1=warmed, 2=captured, 3=disabled
-    void clear_draft_graphs();
+    void clear_draft_graphs();   // the commit graphs too
 };
 
 }  // namespace basalt::core

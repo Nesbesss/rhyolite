@@ -9,6 +9,7 @@
 // as the full dot product. Compile without --use_fast_math.
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/i8_vhead.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/i8_planes.cuh"
@@ -97,6 +98,11 @@ constexpr float kInvVBin = 0.25f;
 constexpr int kKeepMax = 64;
 constexpr int kCostBits = 15;     // Bits for the 5-bit screen. The 4-bit screen gets the other 17.
 constexpr int kListCap = 1024;     // rows checked per block in Stage 2
+
+// The launch's screen switches (i8p_screen_mode). Both kernels of a launch take the same value: stage 2 finishes
+// what stage 1's width left. Every width is exact, since stage 2 recovers each survivor's exact score.
+constexpr int kModeSixList = 1;    // six high bits for any list (keep > 1)
+constexpr int kModeSixWide = 2;    // six high bits for a list over 20
 
 struct alignas(64) I8VScratch {
     unsigned hist[8][kVHist];
@@ -245,9 +251,8 @@ __device__ __forceinline__ void load_full_row(const uint8_t* __restrict__ hi6,
 
 // Top-1 starts with nibbles. A 5-bit pass also reads bit 3. Paying for bit 2 up front is faster when
 // the union of possible winners across the columns would require many sparse tail reads.
-template <int NC>
-__device__ __forceinline__ bool screen_six(int keep) {
-    return (keep > 1 && NC >= 8) || (keep > 20 && NC >= 5);
+__device__ __forceinline__ bool screen_six(int keep, int mode) {
+    return (keep > 1 && (mode & kModeSixList)) || (keep > 20 && (mode & kModeSixWide));
 }
 
 // Bound the missing dot product in integers. With three bits missing, write each low value
@@ -299,7 +304,8 @@ template <int NB, int NC>
 __device__ __forceinline__ void screen_rows(int block, int blocks, int tid, const uint8_t* __restrict__ hi6,
                                             const uint8_t* __restrict__ low, const float* __restrict__ scales,
                                             const int8_t* x_codes, const float* x_scales, float* __restrict__ y,
-                                            int n_out, const int32_t* __restrict__ k_ptr, I8VScratch* __restrict__ vs) {
+                                            int n_out, const int32_t* __restrict__ k_ptr, I8VScratch* __restrict__ vs,
+                                            int mode) {
     __shared__ __align__(16) int4 sx[NC][2][NB];
     __shared__ int suma_i_s[NC];
     __shared__ int sumabs_s[NC];
@@ -311,7 +317,7 @@ __device__ __forceinline__ void screen_rows(int block, int blocks, int tid, cons
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int keep = __ldg(k_ptr);
-    const bool wide = screen_six<NC>(keep);
+    const bool wide = screen_six(keep, mode);
     const bool four = keep == 1;
     const int row0 = block * kWpb + warp;
     const int stride = blocks * kWpb;
@@ -512,9 +518,9 @@ __device__ __forceinline__ void screen_rows(int block, int blocks, int tid, cons
 template <int NB, int NC>
 __global__ void __launch_bounds__(kWpb * kWarp) i8p_screen_kernel(
         const uint8_t* hi6, const uint8_t* low, const float* scales, const int8_t* x_codes,
-        const float* x_scales, float* y, int n_out, const int32_t* k_ptr, I8VScratch* vs) {
+        const float* x_scales, float* y, int n_out, const int32_t* k_ptr, I8VScratch* vs, int mode) {
     screen_rows<NB, NC>((int) blockIdx.x, (int) gridDim.x, (int) threadIdx.x, hi6, low, scales,
-                        x_codes, x_scales, y, n_out, k_ptr, vs);
+                        x_codes, x_scales, y, n_out, k_ptr, vs, mode);
 }
 
 template <int NB, int NC>
@@ -564,7 +570,8 @@ __device__ __forceinline__ void finish_rows(int block, int blocks, int tid, cons
                                             const uint32_t* __restrict__ row_cost, const int8_t* x_codes,
                                             const float* x_scales, float* __restrict__ y, int n_rows, int ld_y,
                                             const int32_t* __restrict__ row_ids, int per_block,
-                                            const int32_t* __restrict__ k_ptr, const I8VScratch* __restrict__ vs) {
+                                            const int32_t* __restrict__ k_ptr, const I8VScratch* __restrict__ vs,
+                                            int mode) {
     __shared__ __align__(16) int4 sx[NC][2][NB];
     __shared__ float sa_s[NC];
     __shared__ uint32_t list[kListCap];
@@ -573,7 +580,7 @@ __device__ __forceinline__ void finish_rows(int block, int blocks, int tid, cons
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int keep = k_ptr != nullptr ? __ldg(k_ptr) : 0;
-    const bool wide = screen_six<NC>(keep);
+    const bool wide = screen_six(keep, mode);
     const bool four = keep == 1;
 
     auto load_x = [&]() {
@@ -705,9 +712,20 @@ template <int NB, int NC>
 __global__ void __launch_bounds__(kWpb * kWarp) i8p_rows_kernel(
         const uint8_t* hi6, const uint8_t* low, const float* scales, const uint32_t* row_cost,
         const int8_t* x_codes, const float* x_scales, float* y, int n_rows, int ld_y, const int32_t* row_ids,
-        int per_block, const int32_t* k_ptr, const I8VScratch* vs) {
+        int per_block, const int32_t* k_ptr, const I8VScratch* vs, int mode) {
     finish_rows<NB, NC>((int) blockIdx.x, (int) gridDim.x, (int) threadIdx.x, hi6, low, scales, row_cost,
-                        x_codes, x_scales, y, n_rows, ld_y, row_ids, per_block, k_ptr, vs);
+                        x_codes, x_scales, y, n_rows, ld_y, row_ids, per_block, k_ptr, vs, mode);
+}
+
+// The screen switches for a window of `nc` columns. A list (keep > 1) takes the 6-bit screen from
+// --exp head_screen6_nc columns on, a list over 20 from --exp head_screen6_wide_nc on. Both default to 16:
+// no window has that many columns (8 at most), so every list takes the 5-bit screen (20 of a row's 24
+// screen bytes a block, with a looser bound: more rows for stage 2); 8 and 5 are the rule before.
+// Every choice is exact. Read once: a captured window keeps its value.
+int i8p_screen_mode(int nc) {
+    static const int six_nc = (int) basalt::core::exp_flag("head_screen6_nc", 16);
+    static const int six_wide_nc = (int) basalt::core::exp_flag("head_screen6_wide_nc", 16);
+    return (nc >= six_nc ? kModeSixList : 0) | (nc >= six_wide_nc ? kModeSixWide : 0);
 }
 
 template <int NB, int NC>
@@ -749,8 +767,9 @@ void launch_i8p_vhead(const void* plane, int n_out, const int8_t* x_codes, const
     const int max_scr = std::max(1, (n_out + kWpb - 1) / kWpb);
     scr_g = std::min(scr_g, max_scr);
 
+    const int mode = i8p_screen_mode(NC);
     launch_pdl(i8p_screen_kernel<NB, NC>, dim3((unsigned) scr_g), dim3(kWpb * kWarp), (size_t) 0, s,
-               hi6, low, scales, x_codes, x_scales, y, n_out, keep_d, vs);
+               hi6, low, scales, x_codes, x_scales, y, n_out, keep_d, vs, mode);
 
     int grid = ex_g;
     if ((long long) grid * kListCap < n_out) grid = (n_out + kListCap - 1) / kListCap;
@@ -758,7 +777,7 @@ void launch_i8p_vhead(const void* plane, int n_out, const int8_t* x_codes, const
     grid = (n_out + per_block - 1) / per_block;
     launch_pdl(i8p_rows_kernel<NB, NC>, dim3((unsigned) grid), dim3(kWpb * kWarp), (size_t) 0, s,
                hi6, low, scales, row_cost, x_codes, x_scales, y, n_out, n_out, (const int32_t*) nullptr,
-               per_block, keep_d, (const I8VScratch*) vs);
+               per_block, keep_d, (const I8VScratch*) vs, mode);
 }
 
 template <int NB, int NC>
@@ -775,7 +794,7 @@ void launch_i8p_exact(const void* plane, int n_out, const int32_t* row_ids, int 
     const int grid = std::min(ex_g, max_g);
     launch_pdl(i8p_rows_kernel<NB, NC>, dim3((unsigned) grid), dim3(kWpb * kWarp), (size_t) 0, s,
                hi6, low, scales, (const uint32_t*) nullptr, x_codes, x_scales, y, n_rows, ld_y, row_ids,
-               kListCap, (const int32_t*) nullptr, (const I8VScratch*) nullptr);
+               kListCap, (const int32_t*) nullptr, (const I8VScratch*) nullptr, 0);
 }
 
 template <int NB>

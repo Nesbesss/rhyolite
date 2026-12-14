@@ -21,8 +21,13 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/kernels/mmvf_pair_tile.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
+#include "dm_plan8.cuh"
 #include "resident_plan.cuh"
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
@@ -43,14 +48,10 @@ __device__ __forceinline__ float warp_max(float value) {
     return value;
 }
 // REG = experts / 32 (16: 512 experts, 8: 256), KT = experts picked
-// one token's selection by one warp (`lane` its lane)
+// one token's selection by one warp (`lane` its lane) from the lane's logits (`values`, used up)
 template <int REG, int KT, bool NORM>
-__device__ __forceinline__ int route_row(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                                         float* __restrict__ weights, int lane) {
-    float values[REG];
-#pragma unroll
-    for (int i = 0; i < REG; ++i) values[i] = logits[lane + i * 32];
-    __syncwarp();
+__device__ __forceinline__ int route_values(float (&values)[REG], int32_t* __restrict__ ids,
+                                            float* __restrict__ weights, int lane) {
     float maximum = -INFINITY;
 #pragma unroll
     for (int i = 0; i < REG; ++i) maximum = max(maximum, values[i]);
@@ -95,6 +96,15 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < KT) weights[lane] = NORM ? selected * inverse_selected_sum : selected;   // !NORM: the softmax probabilities as they are
     return mine;
+}
+template <int REG, int KT, bool NORM>
+__device__ __forceinline__ int route_row(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                         float* __restrict__ weights, int lane) {
+    float values[REG];
+#pragma unroll
+    for (int i = 0; i < REG; ++i) values[i] = logits[lane + i * 32];
+    __syncwarp();
+    return route_values<REG, KT, NORM>(values, ids, weights, lane);
 }
 template <int REG, int KT, bool NORM>
 __launch_bounds__(256, 1)
@@ -320,6 +330,93 @@ __global__ void route_prior(const float* logits, ResidentTabs held, float boost,
         }
     }
 }
+// ---------------------------------------------------------------- the short single-card route in one launch
+// dm_store's row (dec_moe_nvfp4.cuh's DmAct<2048>): a q8_1 row's 64 blocks as the codes of each 16-value sub-block in
+// the order of the NVFP4 nibbles, then the blocks' scales.
+struct RouteAct {
+    int4 codes[2048 / 16];
+    float scales[2048 / 32];
+};
+static_assert(sizeof(RouteAct) == 64 * 36, "a q8_1 row of 2048 values");
+
+// dec_moe.cu is built without --use_fast_math and this file with it, where fabsf, fmaxf and a division compile to
+// abs.ftz, max.ftz and div.approx.ftz (q8_1_fm.cuh spells that build's block out).  dm_store's three operations as the
+// instructions dec_moe.cu's build gives them, so the rows are its bits for every input, a subnormal block included.
+__device__ __forceinline__ float ieee_abs(float a) {
+    float y;
+    asm("abs.f32 %0, %1;" : "=f"(y) : "f"(a));
+    return y;
+}
+__device__ __forceinline__ float ieee_max(float a, float b) {
+    float y;
+    asm("max.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
+    return y;
+}
+__device__ __forceinline__ float ieee_div(float a, float b) {
+    float y;
+    asm("div.rn.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
+    return y;
+}
+// dm_store<2048> (value i of the rows; the warp holds its 32-value block, lane = i % 32), with q8_1_quant's division
+// written out.  q8_1_finite and q8_1_ds compare, copy a sign and convert to fp16: the same in either build.
+__device__ __forceinline__ void route_act_store(float x, RouteAct* rows, int i) {
+    float peak = ieee_abs(x);
+#pragma unroll
+    for (int d = 16; d; d >>= 1) peak = ieee_max(peak, __shfl_xor_sync(0xffffffffu, peak, d));
+    const float scale = q8_1_finite(ieee_div(peak, 127.f));
+    RouteAct& row = rows[i / 2048];
+    const int k = i % 2048;
+    int8_t code = 0;   // q8_1_quant(x, scale, peak)
+    if ((__float_as_uint(peak) << 1) == 0u) {   // peak == 0.0f, which this build's flush-to-zero also takes for a subnormal
+        code = 0;
+    } else {
+        const float q = roundf(ieee_div(x, scale));
+        code = (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
+    }
+    // 0, 8, 1, 9, ... 7, 15
+    reinterpret_cast<int8_t*>(row.codes)[(k & ~15) + 2 * (k & 7) + ((k >> 3) & 1)] = code;
+    if ((k & 31) == 0) row.scales[k / 32] = __low2float(q8_1_ds(scale, 0.f));
+}
+
+// bf16_f32_mmvf_pair_2048's grid and blocks (mmvf_pair_tile: the weights staged before pdl_wait, then the block's
+// logits and gate rows).  A block then counts itself in; the last one has every row of the launch and goes on as the
+// two launches after it did: `route` for each token on a warp of its own, then dm_route8_kernel's block 0 (dm_plan8).
+// Block c < 8 n_tok quantizes values [256 c, 256 c + 256) of x as that kernel's block c + 1 (dm_store).
+// SIG: gate[t] becomes sigmoid_scale_rows_kernel's factor (shared_expert.cu, built without --use_fast_math), by the
+// same expression: __expf and __fdividef are the fast instructions in either build, a subnormal dot gives exp = 1 with
+// or without this build's flush-to-zero, and 1 + exp is at least 1.  route_plan_parity holds the gated rows to it.
+// x and logits are not __restrict__: x is the launch before's output and logits other blocks' (read past L1).
+template <int R, int NT, bool NORM>
+__global__ __launch_bounds__(256) void route_fused_2048(const float* x, const uint16_t* w0, float* logits,
+                                                        const uint16_t* w1, float* gate, int32_t* ids, float* weights,
+                                                        unsigned int* arrive, int sig, DmRouteArgs a) {
+    mmvf_pair_tile<R, NT>(blockIdx.x, x, w0, logits, w1, gate, a.n_tok);   // (pdl_wait is in it)
+    const int tid = threadIdx.x;
+    __shared__ int s_last;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) s_last = atomicAdd(arrive, 1u) + 1u == gridDim.x ? 1 : 0;
+    __syncthreads();
+    if (s_last) {
+        const int warp = tid >> 5, lane = tid & 31;
+        if (warp < a.n_tok) {
+            float values[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) values[i] = __ldcg(logits + warp * 256 + lane + i * 32);
+            __syncwarp();
+            route_values<8, 8, NORM>(values, ids + warp * 8, weights + warp * 8, lane);
+        }
+        if (sig && tid < a.n_tok) gate[tid] = __fdividef(1.0f, 1.0f + __expf(-__ldcg(gate + tid)));
+        __syncthreads();   // the ids the warps wrote, read back by the plan's threads
+        dm_plan8(a, tid);
+        if (tid == 0) *arrive = 0u;   // for the next launch
+    }
+    if ((int) blockIdx.x < a.n_tok * 8) {
+        const int i = (int) blockIdx.x * 256 + tid;
+        route_act_store(x[i], static_cast<RouteAct*>(a.xq), i);
+    }
+}
+
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -413,6 +510,36 @@ void route_prior_top10(const float* logits, const ResidentTabs& held, float lamb
         throw std::invalid_argument("route prior requires a stream and aligned [n,512]/[n,10] buffers");
     launch_pdl(route_prior, dim3((unsigned) n_tok), dim3(32), 0, static_cast<cudaStream_t>(stream), logits, held,
                std::exp(lambda), ids, weights, counts);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+bool native_router_fused_supported(int64_t n_tok, int64_t n_embd, int64_t n_expert, int64_t k) {
+    return n_tok >= 1 && n_tok <= 8 && n_embd == 2048 && n_expert == 256 && k == 8;
+}
+void native_router_fused(const RouteFusedArgs& a, const DmRouteArgs& plan, void* stream) {
+    const auto aligned = [](const void* p, uintptr_t mask) { return p && (reinterpret_cast<uintptr_t>(p) & mask) == 0; };
+    // dec_moe_route's conditions for its short single-card plan (its `split8`), and the pair kernel's for its pointers
+    if (!stream || !native_router_fused_supported(a.n_tok, plan.n_embd, plan.n_expert, plan.k) || plan.n_tok != a.n_tok ||
+        plan.res1 != nullptr || plan.n_x != 0 || plan.sh_gw != nullptr || plan.res0 == nullptr || plan.plan == nullptr ||
+        plan.xq == nullptr || plan.ids != a.ids || plan.x != a.x || !aligned(a.x, 7u) || !aligned(a.w_router, 3u) ||
+        !aligned(a.w_gate, 3u) || !aligned(a.logits, 3u) || !aligned(a.ids, 3u) || !aligned(a.weights, 3u) ||
+        !aligned(a.gate, 3u) || !aligned(a.arrive, 3u) || !aligned(plan.xq, 3u))
+        throw std::invalid_argument("native router (fused): 1..8 tokens of 2048, 256 experts, top 8, one card's plan and "
+                                    "aligned buffers");
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int sig = a.gate_sigmoid ? 1 : 0;
+    // bf16_gemv_fp32_mmvf_pair's rows a block and tokens a tile for this window
+    const auto run = [&]<int R, int NT>() {
+        const auto go = [&]<bool NORM>() {
+            launch_pdl(route_fused_2048<R, NT, NORM>, dim3(256 / R + 1), dim3(256), 0, st, a.x, a.w_router, a.logits,
+                       a.w_gate, a.gate, a.ids, a.weights, a.arrive, sig, plan);
+        };
+        if (a.norm) go.template operator()<true>();
+        else go.template operator()<false>();
+    };
+    if (a.n_tok <= 2) run.template operator()<2, 2>();
+    else if (a.n_tok <= 4) run.template operator()<2, 4>();
+    else run.template operator()<4, 8>();
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

@@ -811,7 +811,7 @@ endif()
 # Defined in cmake/platform.cmake, included above with `warnings`.
 
 # ---- core (GPU runtime) ---------------------------------------------
-add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
+add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp src/core/f4_rows.cpp
                              src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
@@ -1789,6 +1789,12 @@ target_include_directories(row_norm_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(row_norm_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME row_norm_parity COMMAND row_norm_parity)
 
+# the prompt path's int8 rows of the 4-bit row-scaled weights (--exp dense_nvfp4) against the host reference, bitwise
+add_executable(f4row_dequant_parity tests/kernels/f4row_dequant_parity.cpp)
+target_include_directories(f4row_dequant_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(f4row_dequant_parity PRIVATE kernels warnings ${_gpu_runtime_target})
+basalt_gpu_test(NAME f4row_dequant_parity COMMAND f4row_dequant_parity)
+
 if(BUILD_TESTING)
   add_executable(doorbell_abort_test tests/kernels/doorbell_abort_test.cu)
   target_link_libraries(doorbell_abort_test PRIVATE kernels ${_gpu_runtime_target})
@@ -2238,6 +2244,12 @@ add_executable(loader_test tests/core/loader_test.cpp)
 target_link_libraries(loader_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(loader_test)
 basalt_cpu_test(NAME loader_test COMMAND loader_test)
+# the int8 -> 4-bit row-scaled super-blocks of --exp dense_nvfp4 (f4_rows.hpp): layout, scale search, error (host only)
+add_executable(conv_f4_test tests/core/conv_f4_test.cpp src/core/f4_rows.cpp)
+target_include_directories(conv_f4_test PRIVATE include)
+target_link_libraries(conv_f4_test PRIVATE warnings)
+basalt_embed_manifest(conv_f4_test)
+basalt_cpu_test(NAME conv_f4_test COMMAND conv_f4_test)
 add_executable(load_progress_tests
   tests/core/load_progress_suite_main.cpp
   tests/core/load_progress_test.cpp

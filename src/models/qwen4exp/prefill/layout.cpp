@@ -39,6 +39,7 @@ namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
 int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
+uint64_t g_f4_scratch = 0;   // the 4-bit weights' int8 rows (set_f4_scratch); 0: no such weights, no buffer
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
     if (!fused::enabled()) return false;
@@ -337,6 +338,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     // the int8 image of a product's activations (prefill/i8_gemm.hpp), as wide as the widest product input
     m.act_i8 = o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
     m.gemm.bind_i8(m.act_i8, i8::plane_bytes((int64_t) T, D));
+    if (g_f4_scratch > 0) m.gemm.bind_f4(o.take<uint8_t>((size_t) g_f4_scratch, ok), (size_t) g_f4_scratch);
     if (m.g->native_dense) {   // native GGUF blocks' FP32 products, rounded to BF16 rows
         m.nat = o.take<float>(native_floats(), ok);
         m.gemm.bind_native(m.nat, (int64_t) native_floats());
@@ -486,6 +488,11 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
 }
 
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
+void Prefill::set_f4_scratch(uint64_t largest_codes, int64_t widest_in) {
+    g_f4_scratch = largest_codes == 0 ? 0
+                                      : al256(std::max<uint64_t>(std::min(largest_codes, kF4ScratchMax),
+                                                                 128 * (uint64_t) std::max<int64_t>(widest_in, 0)));
+}
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
 void Prefill::set_ring_depth(int slots) { g_ring_depth = std::max(STAGE + 1, std::min(slots, kPrefillRingDeep)); }
@@ -505,11 +512,12 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>(GEMM_WS, ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
     // `carve`'s order, buffer for buffer: R, inj, the row scales, mixed, mixed_bf, mixed_h, bo, steps, the int8
-    // activations (the other hyper-connection rows live in the region).
+    // activations, the 4-bit weights' int8 rows (the other hyper-connection rows live in the region).
     f(T * D);
     f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
+    if (g_f4_scratch > 0) o.take<uint8_t>((size_t) g_f4_scratch, ok);
     if (g.native_dense) f(native_floats());
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;

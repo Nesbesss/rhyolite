@@ -248,6 +248,74 @@ bool dequant_bf16_supported(int ggml_type) noexcept {
 }
 
 namespace {
+
+// The 4-bit row-scaled super-blocks (basalt/core/f4_rows.hpp): 16 E4M3 scales, then 8 blocks of 16 bytes whose low
+// nibbles are values 32b..32b+15 and high nibbles 32b+16..32b+31.  A thread makes one block's 32 int8 values.
+__constant__ float kF4CbE2M1[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};   // 2 x E2M1, E = 5
+__constant__ float kF4CbNL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};   // E = 8
+
+// an E4M3 (FP8 E4M3FN) code's value, exact (the NaN codes are never stored)
+__device__ __forceinline__ float f4_e4m3(uint32_t b) {
+    const uint32_t e = (b >> 3) & 15u, m = b & 7u;
+    const float v = e == 0u ? (float) m * (1.0f / 512.0f) : (float) (8u + m) * __int_as_float((int) (117u + e) << 23);
+    return (b & 0x80u) ? -v : v;
+}
+
+// block t's 32 int8 values (super-block t / 8, its block t % 8) from the codebook `cb` (exponent 2^-E `e`)
+__device__ __forceinline__ void f4row_i8_block(const uint8_t* __restrict__ w, int8_t* __restrict__ out, int64_t t,
+                                               const float* cb, float e) {
+    const int64_t sb = t >> 3;
+    const int b = (int) (t & 7);
+    const uint8_t* p = w + sb * 144;
+    const uint4 q = __ldg(reinterpret_cast<const uint4*>(p + 16 + 16 * b));
+    const float s_lo = f4_e4m3(p[2 * b]) * e, s_hi = f4_e4m3(p[2 * b + 1]) * e;
+    const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+    uint32_t lo[4], hi[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t l = 0, h = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t byte = (qw[j] >> (8 * k)) & 0xffu;
+            const int vl = min(127, max(-127, __float2int_rn(cb[byte & 15u] * s_lo)));
+            const int vh = min(127, max(-127, __float2int_rn(cb[byte >> 4] * s_hi)));
+            l |= ((uint32_t) vl & 0xffu) << (8 * k);
+            h |= ((uint32_t) vh & 0xffu) << (8 * k);
+        }
+        lo[j] = l;
+        hi[j] = h;
+    }
+    uint4* o = reinterpret_cast<uint4*>(out + sb * 256 + 32 * b);
+    o[0] = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+    o[1] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+}
+
+__global__ void __launch_bounds__(256) f4row_i8_kernel(const uint8_t* __restrict__ w, int8_t* __restrict__ out,
+                                                       int64_t blocks, bool nl) {
+    __shared__ float cb[16];
+    if (threadIdx.x < 16) cb[threadIdx.x] = nl ? kF4CbNL[threadIdx.x] : kF4CbE2M1[threadIdx.x];
+    __syncthreads();
+    const int64_t t = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < blocks) f4row_i8_block(w, out, t, cb, nl ? 1.0f / 256.0f : 1.0f / 32.0f);
+}
+
+}  // namespace
+
+void dequant_f4row_i8(const void* f4_codes, int8_t* out_i8, int64_t n_in, int64_t n_out, bool nl_codebook, void* stream) {
+    if (n_in <= 0 || n_out <= 0 || n_in % 256 != 0 || (reinterpret_cast<uintptr_t>(f4_codes) & 15) != 0 ||
+        (reinterpret_cast<uintptr_t>(out_i8) & 15) != 0) {
+        basalt::log::error("basalt", "dequant f4row: unsupported shape %lld x %lld or alignment", (long long) n_out,
+                           (long long) n_in);
+        std::exit(1);
+    }
+    const int64_t blocks = n_out * (n_in / 256) * 8;   // a thread per 32 values
+    f4row_i8_kernel<<<(unsigned) ((blocks + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        (const uint8_t*) f4_codes, out_i8, blocks, nl_codebook);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "dequant f4row launch: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+
+namespace {
 // the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
 bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29; }
 }  // namespace

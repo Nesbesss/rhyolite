@@ -27,6 +27,7 @@
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -166,7 +167,22 @@ bool shared_i8(const NativeSharedWeights& nw, float* gate, float* up, float* out
     return true;
 }
 
+// One projection of q8_1 rows: the F4 row forms on dense_tc (they have no native_mmvq kernel; a column's bits do not
+// depend on the window), every other type on native_mmvq.
+void native_proj(int type, const void* w, const void* x_q8_1, float* y, int64_t n_in, int64_t n_out, int n_tok,
+                 void* stream) {
+    if (is_f4row(type)) {
+        if (!dense_tc_supported(type, (int) n_in, (int) n_out, w))
+            throw std::invalid_argument("shared expert: an F4 row projection of " + std::to_string(n_in) +
+                                        " inputs that dense_tc does not take");
+        dense_tc(type, w, x_q8_1, y, (int) n_in, (int) n_out, n_tok, stream);
+        return;
+    }
+    native_mmvq(type, w, x_q8_1, y, (int) n_in, (int) n_out, n_tok, stream);
+}
+
 // silu(gate) * up into the down projection: one launch for supported int8 rows, else the q8_1 kernel and the projection
+// (the F4 row forms' on dense_tc)
 void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* up, float* out, int64_t n_ff,
                  int64_t n_embd, int n_tok, void* stream) {
     if (nw.down_type == kNativeI8Row && native_i8row_swiglu_down_supported((int) n_ff, n_tok, nw.down_data)) {
@@ -174,7 +190,7 @@ void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* 
         return;
     }
     native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    native_proj(nw.down_type, nw.down_data, nw.q8_1, out, n_ff, n_embd, n_tok, stream);
 }
 }  // namespace
 
@@ -202,18 +218,49 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     }
     native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
     shared_expert_multi_rows(n_tok, nw, gate, up, out, n_embd, n_ff, stream);
-    if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
-    if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
-        if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
-        launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
-                   dim3(THREADS), 0, cs, out, g, (int) n_embd);
+    const bool waited = gate_inp_bf16 == nullptr && g_ready != nullptr;
+    if (waited) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
+    const auto apply_gate = [&] {
+        if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
+            if (gate_inp_bf16 != nullptr)
+                bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+            launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
+                       dim3(THREADS), 0, cs, out, g, (int) n_embd);
+        } else {
+            if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
+            sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), 1u), THREADS, 0, cs>>>(
+                out, g, (int) n_embd);
+        }
+    };
+    if (waited) {   // behind another stream's event: a plain launch, whatever the caller's scope (pdl.hpp)
+        PdlScope plain(false);
+        apply_gate();
     } else {
-        if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
-        sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), 1u), THREADS, 0, cs>>>(
-            out, g, (int) n_embd);
+        apply_gate();
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+}
+
+void shared_expert_multi_ungated(int n_tok, const float* x, const NativeSharedWeights& nw, float* gate, float* up,
+                                 float* out, int64_t n_embd, int64_t n_ff, void* stream) {
+    if (n_tok > kSharedMultiRows) {   // as shared_expert_multi: by calls of kSharedMultiRows rows
+        for (int t0 = 0; t0 < n_tok; t0 += kSharedMultiRows) {
+            NativeSharedWeights c = nw;
+            c.q8_1 = static_cast<uint8_t*>(nw.q8_1) + (size_t) t0 * (size_t) (n_embd / 32) * 36;
+            shared_expert_multi_ungated(std::min(kSharedMultiRows, n_tok - t0), x + (size_t) t0 * n_embd, c,
+                                        gate + (size_t) t0 * n_ff, up + (size_t) t0 * n_ff, out + (size_t) t0 * n_embd,
+                                        n_embd, n_ff, stream);
+        }
+        return;
+    }
+    if (n_tok < 1 || n_ff > n_embd || !x || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
+        throw std::invalid_argument("shared_expert_multi_ungated: needs tokens, native weights, scratch and a stream");
+    // shared_expert_multi's one-token kernel for these types dots and applies its gate itself: its rows are not these
+    if (n_tok == 1 && native_shexp_q6k_ok(nw.gate_type, nw.up_type, nw.down_type, (int) n_embd, (int) n_ff))
+        throw std::invalid_argument("shared_expert_multi_ungated: the fused one-token path applies its own gate");
+    native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+    shared_expert_multi_rows(n_tok, nw, gate, up, out, n_embd, n_ff, stream);
 }
 
 void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
@@ -235,6 +282,17 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
         if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {
             const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
             native_i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
+        } else if (is_f4row(nw.gate_type) || is_f4row(nw.up_type)) {
+            // the F4 row forms: gate and up in one dense_tc_pair launch where it takes the pair (16-byte aligned weights),
+            // else a projection each (either way a column's bits do not depend on the window)
+            if (dense_tc_pair_supported(nw.gate_type, nw.up_type, (int) n_embd) && ((uintptr_t) nw.gate_data & 15) == 0 &&
+                ((uintptr_t) nw.up_data & 15) == 0)
+                dense_tc_pair(nw.gate_type, nw.gate_data, gate, (int) n_ff, nw.up_type, nw.up_data, up, (int) n_ff, nw.q8_1,
+                              (int) n_embd, n_tok, stream);
+            else {
+                native_proj(nw.gate_type, nw.gate_data, nw.q8_1, gate, n_embd, n_ff, n_tok, stream);
+                native_proj(nw.up_type, nw.up_data, nw.q8_1, up, n_embd, n_ff, n_tok, stream);
+            }
         } else {
             native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
             native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream2 ? stream2 : stream);
@@ -265,18 +323,25 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32,
                    const NativeSharedWeights* native) {
     if (n_embd <= 0 || n_ff <= 0) return;
-    const bool native_gate = native && native->gate_data && native_mmvq_supported(native->gate_type);
-    const bool native_up = native && native->up_data && native_mmvq_supported(native->up_type);
-    const bool native_down = native && native->down_data && native_mmvq_supported(native->down_type);
+    // native_mmvq's types, and the F4 row forms on dense_tc (native_proj)
+    auto native_ok = [](int t) { return native_mmvq_supported(t) || is_f4row(t); };
+    const bool native_gate = native && native->gate_data && native_ok(native->gate_type);
+    const bool native_up = native && native->up_data && native_ok(native->up_type);
+    const bool native_down = native && native->down_data && native_ok(native->down_type);
     const bool native_projection = native_gate || native_up || native_down;
     if (!x_f32) throw std::invalid_argument("shared_expert requires the unrounded x_f32");
     if (native_projection) {
         if (!native->q8_1 || !stream || n_embd > INT_MAX || n_ff > INT_MAX)
             throw std::invalid_argument("shared_expert native projections require scratch, stream and int32 dimensions");
         // Validate every active shape before any kernel is enqueued.
-        if (native_gate) native_mmvq_weight_bytes(native->gate_type, (int) n_embd, (int) n_ff);
-        if (native_up) native_mmvq_weight_bytes(native->up_type, (int) n_embd, (int) n_ff);
-        if (native_down) native_mmvq_weight_bytes(native->down_type, (int) n_ff, (int) n_embd);
+        auto validate = [](int t, const void* w, int64_t n_in, int64_t n_out) {
+            if (!is_f4row(t)) native_mmvq_weight_bytes(t, (int) n_in, (int) n_out);
+            else if (!dense_tc_supported(t, (int) n_in, (int) n_out, w))
+                throw std::invalid_argument("shared_expert: an F4 row projection dense_tc does not take");
+        };
+        if (native_gate) validate(native->gate_type, native->gate_data, n_embd, n_ff);
+        if (native_up) validate(native->up_type, native->up_data, n_embd, n_ff);
+        if (native_down) validate(native->down_type, native->down_data, n_ff, n_embd);
     }
     if (scratch == nullptr) {
         basalt::log::error("basalt", "shared_expert: scratch is null; the caller owns it "
@@ -315,11 +380,11 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     if (native_gate || native_up)
         native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
     if (native_gate)
-        native_mmvq(native->gate_type, native->gate_data, native->q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
+        native_proj(native->gate_type, native->gate_data, native->q8_1, gate, n_embd, n_ff, 1, stream);
     else
         gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
     if (native_up)
-        native_mmvq(native->up_type, native->up_data, native->q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
+        native_proj(native->up_type, native->up_data, native->q8_1, up, n_embd, n_ff, 1, stream);
     else
         gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
     if (native_projection && native_down && fused_swiglu_q81_enabled()) {
@@ -334,7 +399,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
         // what `ggml_mul_mat` does for every matmul in the model.
         if (native_down) {
             native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
-            native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
+            native_proj(native->down_type, native->down_data, native->q8_1, out, n_ff, n_embd, 1, stream);
         } else if (down_form.act_kind == 1) {
             if (n_ff % 256 != 0) {
                 basalt::log::error("basalt", "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "

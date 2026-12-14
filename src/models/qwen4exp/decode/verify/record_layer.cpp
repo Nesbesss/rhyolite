@@ -108,6 +108,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         pa.value = ple_side ? v_.ple_val_ : v_.z_;
         pa.history = v_.batch_rec_ ? v_.ple_work_ : ss.ple.hist; pa.segs = v_.batch_rec_ ? v_.segb_ : nullptr;
         pa.hist_snap = v_.hist_snap_; pa.scratch = v_.ple_win_; pa.T = n;
+        pa.tree_meta = v_.batch_rec_ ? nullptr : v_.tree_;
         try {
             native_ple_window(pa, ss.ple.w, cs);
         } catch (const std::exception& e) {
@@ -189,6 +190,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ma.out = mid_chain_out_exact(ma.type_o, ma.wo);
             ma.in_place = n == 1 && v_.gdn_in_place_;
             ma.rec_flags = v_.mid_rec_flags_;
+            ma.tree_meta = v_.batch_rec_ ? nullptr : v_.tree_;
             mid_ok = mid_chain_supported(ma);
         }
     }
@@ -302,6 +304,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     const bool pk_ring = dm && sh_fork && sh_stream == v_.sh_hi_ && v_.ring_hi_ != nullptr;
     ring_fork = pk_ring;
     packed_nvfp4 = false;
+    sh_comb = false;
     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
     glue_on = false;
     if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_hc && hc_fused_q8_rows_ok() && n <= kVerifySegMaxT) {   // (the read's published counts are one tile's)
@@ -367,11 +370,66 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                          ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
                                                          (int) N, (int) g.n_ff));
+    // the layer's short NVFP4 plan (dec_moe_route's mode 3, post's dec_moe_nvfp4), known before the router's launch
+    bool nvfp4_plan = false;
+    if (dm && pk_ring && !glue_on && v_.dm_->vram < 0 && v_.dm_->pdev < 0 && v_.dm_->xp.empty() && n > 0 && n <= 8 &&
+        K == 8 && NE == 256 && N == 2048) {
+        const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
+        nvfp4_plan = f.gu_act != basalt::kernels::cpu::kNativeActF32 &&
+                     dec_moe_nvfp4_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.f, f.up_type));
+    }
+    // the device-planned tail's route arguments (the tiers, CUDA0's plan, the q8_1 rows and the rings)
+    const auto dm_route_args = [&]() {
+        DmRouteArgs ra;
+        ra.ids = v_.ids_; ra.x = xm; ra.n_tok = n; ra.k = (int) K; ra.n_embd = (int) N;
+        ra.n_expert = (int) g.n_expert; ra.layer = (int) l;
+        ra.res0 = v_.dm_->res0 + l * g.n_expert;
+        ra.res1 = v_.dm_->pdev >= 0 ? v_.dm_->res1 + l * g.n_expert : nullptr;
+        ra.cache_base = v_.hits_.cache_base; ra.slot_off = v_.dm_->slot_off; ra.blob = (long long) v_.hits_.blob;
+        ra.plan = v_.dm_->plan; ra.xq = v_.nat_xq_;
+        const int64_t r = l - v_.lb_;
+        ra.ring_m = v_.dm_->m_ring + r; ra.x_m = v_.dm_->m_x + (size_t) r * v_.dm_->x_stride;
+        ra.xq_m = v_.dm_->m_xq + (size_t) r * v_.dm_->xq_stride;
+        ra.host_seq_m = v_.m_seq_; ra.peer_seq_m = v_.dm_->m_w;
+        ra.n_x = (int) v_.dm_->xp.size();
+        for (int q = 0; q < ra.n_x; ++q) {
+            const DecMoe::XPeer& x = v_.dm_->xp[(size_t) q];
+            ra.xres[q] = x.res + l * g.n_expert;
+            ra.xring_m[q] = x.m_ring + r;
+            ra.xseq_m[q] = x.m_w;
+        }
+        ra.ring = (uint32_t) (r + 1); ra.ctr = v_.dm_->ctr;
+        ra.stats = v_.dm_->wstat;
+        ra.peer_cap = 0;
+        ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
+        return ra;
+    };
+    // --exp a3b_fused_route (default 1): on the short NVFP4 plan's layers the router's three launches (the pair GEMV,
+    // the top 8 and the route's mode 3) are one kernel with their bits (native_router_fused); the ring's launch then
+    // follows it directly.  Not with the opt-in routing changes, which rewrite the picks between the launches.
+    static const bool fused_route_on = basalt::core::exp_flag("a3b_fused_route", 1) != 0;
+    static const bool sh_unstarve_on = basalt::core::exp_flag("a3b_sh_unstarve", 1) != 0;
+    const bool route_fused = fused_route_on && nvfp4_plan && sh_pair && !v_.batch_rec_ && !v_.prof_on_ &&
+                             !(v_.route_prior_ > 0.0f) && !(v_.route_tail_skip_ > 0) &&
+                             native_router_fused_supported(n, N, NE, K) && ((uintptr_t) w_router->data & 3u) == 0 &&
+                             ((uintptr_t) v_.mixed_ & 7u) == 0;
+    // --exp a3b_sh_unstarve (default 1), with the fused route: its kernel leaves sigmoid(gate input) in sh_g_ and
+    // post's combine applies it (dec_moe_combine's shared_gate, as with sh_read), so the side branch ends with its down
+    // projection and waits for nothing on this stream.  Under dm only that combine reads shared_.
+    sh_comb = sh_unstarve_on && route_fused;
     if (routed) {
     } else if (router_multi) {
         try {
             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
-            if (sh_pair) {
+            if (route_fused) {
+                RouteFusedArgs fa;
+                fa.x = v_.mixed_; fa.w_router = (const uint16_t*) w_router->data; fa.w_gate = (const uint16_t*) w_gi->data;
+                fa.logits = v_.logits_; fa.ids = v_.ids_; fa.weights = v_.w_; fa.gate = v_.sh_g_;
+                fa.gate_sigmoid = sh_comb; fa.norm = g.norm_topk; fa.n_tok = n;
+                fa.arrive = v_.dm_->ctr + 8;   // a word of its own beside the ring's arrivals (16 zeroed words)
+                native_router_fused(fa, dm_route_args(), cs);
+                if (sh_fork && !sh_comb) cudaEventRecord(v_.ev_rg_, cs);
+            } else if (sh_pair) {
                 bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, NE,
                                          (const uint16_t*) w_gi->data, v_.sh_g_, 1, 1, N, n, cs);
                 if (sh_fork) cudaEventRecord(v_.ev_rg_, cs);
@@ -379,7 +437,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
                                           NE, n, cs);
             }
-            if (route_planned) {
+            if (route_fused) {   // routed and planned by the launch above
+            } else if (route_planned) {
                 ResidentPlanArgs pa;
                 pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
                 pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.slot_off_d_; pa.blob = (long long) v_.hits_.blob;
@@ -410,28 +469,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                             v_.dm_->route_counts, cs);
     }
     if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
-        DmRouteArgs ra;
-        ra.ids = v_.ids_; ra.x = xm; ra.n_tok = n; ra.k = (int) K; ra.n_embd = (int) N;
-        ra.n_expert = (int) g.n_expert; ra.layer = (int) l;
-        ra.res0 = v_.dm_->res0 + l * g.n_expert;
-        ra.res1 = v_.dm_->pdev >= 0 ? v_.dm_->res1 + l * g.n_expert : nullptr;
-        ra.cache_base = v_.hits_.cache_base; ra.slot_off = v_.dm_->slot_off; ra.blob = (long long) v_.hits_.blob;
-        ra.plan = v_.dm_->plan; ra.xq = v_.nat_xq_;
+        DmRouteArgs ra = dm_route_args();
         const int64_t r = l - v_.lb_;
-        ra.ring_m = v_.dm_->m_ring + r; ra.x_m = v_.dm_->m_x + (size_t) r * v_.dm_->x_stride;
-        ra.xq_m = v_.dm_->m_xq + (size_t) r * v_.dm_->xq_stride;
-        ra.host_seq_m = v_.m_seq_; ra.peer_seq_m = v_.dm_->m_w;
-        ra.n_x = (int) v_.dm_->xp.size();
-        for (int q = 0; q < ra.n_x; ++q) {
-            const DecMoe::XPeer& x = v_.dm_->xp[(size_t) q];
-            ra.xres[q] = x.res + l * g.n_expert;
-            ra.xring_m[q] = x.m_ring + r;
-            ra.xseq_m[q] = x.m_w;
-        }
-        ra.ring = (uint32_t) (r + 1); ra.ctr = v_.dm_->ctr;
-        ra.stats = v_.dm_->wstat;
-        ra.peer_cap = 0;
-        ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
         PdlScope pr(false);   // after the router's kernel: a plain launch
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
             glue_ring = ra;
@@ -448,14 +487,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 dec_moe_route(rp, v_.ring_hi_);
             }
             cudaEventRecord(v_.ev_ring_join_, v_.ring_hi_);
-            if (v_.dm_->vram < 0 && !ra.res1 && ra.n_x == 0 && n > 0 && n <= 8 && K == 8 && NE == 256 && N == 2048) {
-                const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
-                packed_nvfp4 = f.gu_act != basalt::kernels::cpu::kNativeActF32 &&
-                               dec_moe_nvfp4_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.f, f.up_type));
-            }
+            packed_nvfp4 = nvfp4_plan;
             ra.mode = packed_nvfp4 ? 3 : 1;
         }
-        if (!glue_on) dec_moe_route(ra, cs);
+        if (!glue_on && !route_fused) dec_moe_route(ra, cs);   // (the fused route wrote mode 3's plan and rows)
     } else if (route_planned) {
     } else if (v_.ar_on()) {
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -485,12 +520,23 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
         nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
         nsw.q8_1 = sh_fork ? v_.sh_xq_ : v_.xq_;
+        // --exp a3b_sh_unstarve: the side chain's kernels as programmatic dependents of each other (the first a plain
+        // launch, behind the fork's event), so the SwiGLU and down blocks are resident, waiting, before the routed
+        // experts' gate/up launch fills the SMs, instead of queueing behind its blocks one launch at a time.  Where
+        // the chain is the int8 rows' three kernels (shared_i8), each of which waits before it reads; or the F4 row forms'
+        // (dense_tc_pair, the SwiGLU's q8_1, dense_tc), the same: weights staged before the wait, activations after it.
+        const bool sh_i8 = nsw.gate_type == kNativeI8Row && nsw.up_type == kNativeI8Row && nsw.down_type == kNativeI8Row;
+        const bool sh_f4 = is_f4row(nsw.gate_type) && is_f4row(nsw.up_type) && is_f4row(nsw.down_type);
+        const bool sh_pdl = sh_unstarve_on && pdl && dm && sh_fork && sh_pair && n <= 8 && N == 2048 && g.n_ff == 512 &&
+                            (sh_i8 || sh_f4);
         {
         try {
-            PdlScope psh(false);   // the side chain's kernels follow each other
+            PdlScope psh(sh_pdl, true);   // the side chain's kernels follow each other
             if (sh_read)
                 shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
                                          v_.ev_sh2_);
+            else if (sh_comb)   // ungated: the combine has the factor
+                shared_expert_multi_ungated(n, xm, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream);
             else
                 shared_expert_multi(n, xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_gate_,
                                     v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream,

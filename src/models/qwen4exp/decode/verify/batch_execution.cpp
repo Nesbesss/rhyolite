@@ -73,6 +73,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     bm_used_[R] = ++bm_tick_;
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
+    if (h_tree_ != nullptr) h_tree_[0] = 0;
     const int64_t CB = 2 + max_t_;
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);

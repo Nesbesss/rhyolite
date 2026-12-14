@@ -1017,7 +1017,9 @@ public:
         d.history_len = hist_n;
         req_sp.counter = draws_;
         tree_acc_ = -1;
-        if (T > 1 && !tail_only && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
+        if (T > 1 && !tail_only && own_drafts_ && !grammar_mutated_ && ppl == nullptr &&
+            req_logprobs < 0 && (gguard == nullptr || !gguard->on()))
+            d.tree_accepted = &tree_acc_;
         const basalt::model::Result r = rt_.session().decode_window(d);
         if (r.ok() && tree_acc_ >= 0)
             for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];

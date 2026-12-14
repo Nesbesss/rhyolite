@@ -1211,4 +1211,99 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     gpu_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
 }
 
+namespace {
+__global__ void qsa_compact_tree_kernel(QsaTreeCompactPlan p) {
+    const int bi = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    if (bi < p.n_layers) {
+        const int32_t* pt = p.page_table[bi];
+        const int nsc = p.head_dim / p.q8_group;
+        for (int k = 1; k < p.len; ++k) {
+            const int src = p.path[k];
+            if (src != k) {
+                const int64_t pos_dst = p.pos0 + k;
+                const int64_t pos_src = p.pos0 + src;
+                const int64_t pg_dst = (int64_t) pt[pos_dst / p.page_size];
+                const int64_t pg_src = (int64_t) pt[pos_src / p.page_size];
+                if (pg_dst >= 0 && pg_src >= 0) {
+                    const int64_t off_dst = pos_dst % p.page_size;
+                    const int64_t off_src = pos_src % p.page_size;
+                    for (int h = 0; h < p.n_kv_heads; ++h) {
+                        const int64_t r_dst = (pg_dst * p.n_kv_heads + h) * p.page_size + off_dst;
+                        const int64_t r_src = (pg_src * p.n_kv_heads + h) * p.page_size + off_src;
+                        if (p.k_q[bi] != nullptr) {
+                            for (int d = tid; d < p.head_dim; d += blockDim.x) {
+                                p.k_q[bi][r_dst * p.head_dim + d] = p.k_q[bi][r_src * p.head_dim + d];
+                                p.v_q[bi][r_dst * p.head_dim + d] = p.v_q[bi][r_src * p.head_dim + d];
+                            }
+                            for (int g = tid; g < nsc; g += blockDim.x) {
+                                p.k_scale[bi][r_dst * nsc + g] = p.k_scale[bi][r_src * nsc + g];
+                                p.v_scale[bi][r_dst * nsc + g] = p.v_scale[bi][r_src * nsc + g];
+                            }
+                        } else if (p.k_q4[bi] != nullptr) {
+                            for (int d = tid; d < p.q4_row_bytes; d += blockDim.x) {
+                                p.k_q4[bi][r_dst * p.q4_row_bytes + d] = p.k_q4[bi][r_src * p.q4_row_bytes + d];
+                                p.v_q4[bi][r_dst * p.q4_row_bytes + d] = p.v_q4[bi][r_src * p.q4_row_bytes + d];
+                            }
+                        } else if (p.k_pool[bi] != nullptr) {
+                            for (int d = tid; d < p.head_dim; d += blockDim.x) {
+                                p.k_pool[bi][r_dst * p.head_dim + d] = p.k_pool[bi][r_src * p.head_dim + d];
+                                p.v_pool[bi][r_dst * p.head_dim + d] = p.v_pool[bi][r_src * p.head_dim + d];
+                            }
+                        }
+                    }
+                }
+                if (p.idx_raw_L != nullptr) {
+                    float* base = p.idx_raw_L + (size_t) bi * (size_t) p.idx_mt * (size_t) p.idx_dim;
+                    for (int d = tid; d < p.idx_dim; d += blockDim.x)
+                        base[(size_t) k * p.idx_dim + d] = base[(size_t) src * p.idx_dim + d];
+                }
+            }
+            __syncthreads();
+        }
+    } else if (bi == p.n_layers) {
+        if (p.pos_k != nullptr) {
+            for (int k = 1; k < p.len; ++k) {
+                const int src = p.path[k];
+                if (src != k) {
+                    for (int h = tid; h < p.n_kv_heads; h += blockDim.x)
+                        p.pos_k[k * p.n_kv_heads + h] = p.pos_k[src * p.n_kv_heads + h];
+                }
+                __syncthreads();
+            }
+        }
+    } else if (p.hist_snap != nullptr) {
+        // the PLE history after each kept row (blocks past the layers' and the positions'): row k takes node path[k]'s,
+        // every k (a commit of any kept count reads its last row).  The path ascends with path[k] >= k, so in ascending
+        // k no source row is one already written; element i is one thread's in every row, so no barrier is needed.
+        const int64_t i0 = (int64_t) (bi - p.n_layers - 1) * (int64_t) blockDim.x + tid;
+        const int64_t stride = ((int64_t) gridDim.x - p.n_layers - 1) * (int64_t) blockDim.x;
+        for (int k = 1; k < p.len; ++k) {
+            const int src = p.path[k];
+            if (src == k) continue;
+            const float* s = p.hist_snap + (size_t) src * (size_t) p.hist_floats;
+            float* d = p.hist_snap + (size_t) k * (size_t) p.hist_floats;
+            for (int64_t i = i0; i < p.hist_floats; i += stride) d[i] = s[i];
+        }
+    }
+}
+constexpr int kCompactHistBlocks = 16;   // the PLE snapshot rows' copy (NG_HIST x hc_dim floats a row)
+}  // namespace
+
+void qsa_compact_tree(const QsaTreeCompactPlan& plan, void* stream) {
+    if (plan.len <= 1 || plan.n_layers <= 0) return;
+    // Every move is in place in ascending k: it needs a root-to-leaf path of the window's nodes (path[0] = 0, then
+    // ascending, so path[k] >= k), each a row the buffers hold.
+    const int rows = plan.idx_mt > 0 ? std::min(plan.idx_mt, 8) : 8;
+    bool path_ok = plan.len <= 8 && plan.path[0] == 0;
+    for (int k = 1; k < plan.len && path_ok; ++k) path_ok = plan.path[k] > plan.path[k - 1] && plan.path[k] < rows;
+    if (!path_ok) {
+        basalt::log::error("basalt", "qsa_compact_tree: the path is not a root-to-leaf path of the window's nodes");
+        std::exit(1);
+    }
+    const int hist_blocks = plan.hist_snap != nullptr && plan.hist_floats > 0 ? kCompactHistBlocks : 0;
+    qsa_compact_tree_kernel<<<(unsigned) (plan.n_layers + 1 + hist_blocks), 256, 0, (cudaStream_t) stream>>>(plan);
+    check("qsa_compact_tree");
+}
+
 }  // namespace basalt::kernels

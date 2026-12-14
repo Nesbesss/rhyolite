@@ -58,6 +58,7 @@ struct MP {
     int lay;                             // bench: the launch's index in the stamp buffer
     int in_place;                        // MidChainArgs::in_place
     int rflag;                           // MidChainArgs::rec_flags
+    const int32_t* tree_meta;            // MidChainArgs::tree_meta ([0]=is_tree, [2..9]=parent)
 };
 // per-launch-set flag words: one per qkv tile, then the alpha/beta producers' count
 constexpr int NFLG = P_NTQ + 1;
@@ -137,7 +138,8 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     // there are fewer) and a CTA may take several out tiles
     const bool full = MID_TUNED && G == R_CTA0 + R_HV;
     const bool split = G == R_CTA0 + R_HV || (MID_SPLIT == -4 && G >= 2 * R_HV);
-    const bool pack = P_NIN == 2048 && R_HV == 32 && G == 36 && FQ == kNativeI8Row && FZ == kNativeI8Row;
+    // (the int8-row pair and the F4 forms' pairs: a tile split of its own type-independent bits, on the 36-SM grid)
+    const bool pack = P_NIN == 2048 && R_HV == 32 && G == 36 && FQ == FZ && (FQ == kNativeI8Row || f4_type(FQ));
     PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, split ? MID_SPLIT : -1);
     if (pack) {
         // Four projection-only CTAs take 16 qkv + 8 z tiles each. The 32 recurrence CTAs
@@ -217,7 +219,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             m_tile(p, P, ps.tile(k), s, by, ty, y, no, row0);
             mwait(&P.slot[slot], ((PH >> (PB_SLOT + slot)) ^ (unsigned) (k / ns)) & 1u);   // slot uses before tile k: k / ns
             const uint8_t* sl = reinterpret_cast<const uint8_t*>(sm) + (size_t) slot * P.geo.slotb;
-            const int row_bytes = (P_NIN / 256) * sb_bytes(ty);
+            const int row_bytes = (P_NIN / 256) * (f4_type(FQ) ? sb_bytes(ty) : sb_bytes_base(ty));   // (the F4 forms in their instances only)
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
             by_tq_tz<FQ, FZ>(ty, P.geo.tq, [&](auto TY) { pair_terms_xr<decltype(TY)::value>(acc, sl + g * row_bytes, sl + (g + 8) * row_bytes, lw, hb, n, t, nchunk, xs, P.grid); });
             float* rw = gred + lw * 16 * kMaxCols;
@@ -237,6 +239,8 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                     const float v = ((rr2[0] + rr2[4 * WS]) + (rr2[WS] + rr2[5 * WS])) + ((rr2[2 * WS] + rr2[6 * WS]) + (rr2[3 * WS] + rr2[7 * WS]));
                     if (ty == kNativeI8Row)   // times the row's scale, past the matrix's codes
                         y[(size_t) col * no + row0 + row] = i8row_out(v, ps.tile(k) < P_NTQ ? P.lwq : P.lwz, no, row_bytes, row0 + row);
+                    else if (f4_type(FQ) && f4_type(ty))   // the F4 forms (their instances only): dense_tc_pair's epilogue
+                        y[(size_t) col * no + row0 + row] = f4row_out(v, ps.tile(k) < P_NTQ ? P.lwq : P.lwz, no, row_bytes, row0 + row, ty);
                     else
                         y[(size_t) col * no + row0 + row] = v;
                 }
@@ -301,17 +305,19 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         }
         // the state tile: after the hop and the qkv loads (an in-flight 64 KB copy delays this SM's loads and polls)
         if (tid == 0) { pfence(); mbar_expect_tx(&P.rbar, S * S * 4); tma_2d(sm, reinterpret_cast<const CUtensorMap*>(&p.stm), head * S, 0, &P.rbar); }
+        const bool is_tree = p.tree_meta != nullptr && p.tree_meta[0] != 0;
+        const int32_t* tpar = is_tree ? (p.tree_meta + 2) : nullptr;
         float yq[TM], yk[TM], yv[TM];   // yv: rank's value columns (rg 1), held for the second half's staging
 #pragma unroll
         for (int t = 0; t < TM; ++t) {
             if (t >= T) break;
-            yq[t] = conv_silu_x(hq, wq, xq, t);
-            yk[t] = conv_silu_x(hk, wk, xk, t);
+            yq[t] = is_tree ? conv_silu_tree<TM>(hq, wq, xq, t, tpar) : conv_silu_x(hq, wq, xq, t);
+            yk[t] = is_tree ? conv_silu_tree<TM>(hk, wk, xk, t, tpar) : conv_silu_x(hk, wk, xk, t);
             float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
             for (int o = 16; o > 0; o >>= 1) { sq += __shfl_xor_sync(0xffffffffu, sq, o); sk += __shfl_xor_sync(0xffffffffu, sk, o); }
             if (lane == 0) { RS_.part[rank][0][t][rg] = sq; RS_.part[rank][1][t][rg] = sk; }
             if (rg == 1) {
-                yv[t] = conv_silu_x(hv, wv, xv, t);
+                yv[t] = is_tree ? conv_silu_tree<TM>(hv, wv, xv, t, tpar) : conv_silu_x(hv, wv, xv, t);
                 if (t < RXT) RS_.v[rank][t][lane] = yv[t];
                 a.h[(size_t) t * Cc + cv] = yv[t];
             }
@@ -341,8 +347,9 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             for (int r = 0; r < RPG; ++r) sreg[r] = stile[(rg * RPG + r) * S + col];
         }
         cbar();   // the state tile is consumed (the out tile lands there); also the ranks' qn/kn
-        if (out_role && hi == n_heads - 1 && tid == 32) out_req(b);
+        if (!is_tree && out_role && hi == n_heads - 1 && tid == 32) out_req(b);
         float wsum_t = 0.0f;
+        if (!is_tree) {
         for (int t = 0; t < T; ++t) {
             if (TM > RXT && t == RXT) {   // the second half's q/k/v into the staging rows, once every rank has read the first's
                 cbar();
@@ -373,6 +380,64 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             barn(bid, 128);
             if (rg == 0)
                 RS_.oc[rank][t][lane] = (RS_.red_o[rank][0][lane] + RS_.red_o[rank][1][lane] + RS_.red_o[rank][2][lane] + RS_.red_o[rank][3][lane]) * rsqrtf((float) S);
+        }
+        } else {
+            struct TreeRecS {
+                float qn[XT][S];
+                float kn[XT][S];
+                float v[4][XT][32];
+                float delta[4][XT][32];
+            };
+            TreeRecS& TS = *reinterpret_cast<TreeRecS*>(sm);
+            if (rank == 0) {
+                for (int t = 0; t < T; ++t) { TS.qn[t][ltid] = yq[t]; TS.kn[t][ltid] = yk[t]; }
+            }
+            if (rg == 1) {
+                for (int t = 0; t < T; ++t) TS.v[rank][t][lane] = yv[t];
+            }
+            cbar();
+            const float* sb_init = a.state + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+            int cur_state = -1;
+            for (int t = 0; t < T; ++t) {
+                const int par = tpar[t];
+                if (par != cur_state) {
+#pragma unroll
+                    for (int r = 0; r < RPG; ++r) sreg[r] = sb_init[r * (size_t) a.h_v * S];
+                    int anc[XT];
+                    int na = 0;
+                    for (int u = par; u >= 0 && na < XT; u = tpar[u]) anc[na++] = u;
+                    for (int k = na - 1; k >= 0; --k) {
+                        const int u = anc[k];
+                        const float gg_u = __expf(RS_.g[rank][u]);
+                        const float du = TS.delta[rank][u][lane];
+#pragma unroll
+                        for (int r = 0; r < RPG; ++r)
+                            sreg[r] = fmaf(gg_u, sreg[r], TS.kn[u][rg * RPG + r] * du);
+                    }
+                }
+                const float gg = __expf(RS_.g[rank][t]);
+                float kv = 0.0f;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) kv = fmaf(sreg[r], TS.kn[t][rg * RPG + r], kv);
+                RS_.red_kv[rank][rg][lane] = kv;
+                barn(bid, 128);
+                const float kv_col = RS_.red_kv[rank][0][lane] + RS_.red_kv[rank][1][lane] + RS_.red_kv[rank][2][lane] + RS_.red_kv[rank][3][lane];
+                const float delta = (TS.v[rank][t][lane] - gg * kv_col) * RS_.b[rank][t];
+                if (rg == 0) TS.delta[rank][t][lane] = delta;
+                float o = 0.0f;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) {
+                    sreg[r] = fmaf(gg, sreg[r], TS.kn[t][rg * RPG + r] * delta);
+                    o = fmaf(sreg[r], TS.qn[t][rg * RPG + r], o);
+                }
+                RS_.red_o[rank][rg][lane] = o;
+                barn(bid, 128);
+                if (rg == 0)
+                    RS_.oc[rank][t][lane] = (RS_.red_o[rank][0][lane] + RS_.red_o[rank][1][lane] + RS_.red_o[rank][2][lane] + RS_.red_o[rank][3][lane]) * rsqrtf((float) S);
+                cur_state = t;
+            }
+            cbar();
+            if (out_role && hi == n_heads - 1 && tid == 32) out_req(b);
         }
         if (p.in_place != 0 && T == 1) {   // a one-row window keeps its row: the state after it, where it was read
             float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
@@ -406,7 +471,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     // ======== out (dense_tc_one<type, 24 logical warps> on 16 warps)
     if (out_role) {
         const int g = lane >> 2, t = lane & 3, nb32 = O_NIN / 32;
-        const int ors = P.geo.ors, osb = sb_bytes(P.geo.to);
+        const int ors = P.geo.ors, osb = f4_type(FO) ? sb_bytes(P.geo.to) : sb_bytes_base(P.geo.to);
         constexpr int RC = o_rc(TM);
         constexpr bool oxs_fixed = FO != 0 && TM <= RXT && make_geo(23, 23, FO, RC).ox + TM * (O_NIN / 32) * kQ81 <= OFF_PERM;
         const bool oxs = FO != 0 && TM <= RXT ? oxs_fixed : P.geo.ox + T * nb32 * kQ81 <= OFF_PERM;   // x staged in smem (else read from L2 through L1)
@@ -554,6 +619,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                     bov = (h[0] + h[1]) + (h[2] + h[3]);
                 }
                 if (P.geo.to == kNativeI8Row) bov = i8row_out(bov, P.lwo, O_NOUT, P.geo.orow, ot * 16 + row);
+                if constexpr (f4_type(FO)) bov = f4row_out(bov, P.lwo, O_NOUT, P.geo.orow, ot * 16 + row, FO);
                 P.lbo[(size_t) col * O_NOUT + ot * 16 + row] = bov;
             }
         }
@@ -618,9 +684,24 @@ constexpr int kMidCtas = R_CTA0 + R_HV;   // the grid that keeps the tuned split
 constexpr int kMidMinCtas = 16;
 using MFn = void (*)(MP);
 bool type_ok(int t) { return t == 8 || t == 12 || t == 13 || t == 14 || t == 21 || t == 23; }
-// Q8_0 has its own instance: all three types Q8_0, not the stamping build; so has the int8-row form
+// the F4 row forms' instances (MID_F4): the 2048-wide build, the int8-row form's (whose packs they are converted from); a
+// wider build runs them on the unfused kernels. The F4 out tile whole in smem below rec, as the int8-row form's
+#if MID_N == 2048
+#define MID_F4 1
+#else
+#define MID_F4 0
+#endif
+constexpr bool F4_FITS = MID_F4 && OFF_REC >= 16 * one_row_stride((O_NIN / 256) * (int) kF4RowSbBytes) &&
+                         make_geo(kNativeF4Row, kNativeF4Row, kNativeF4Row, 8).ox <= OFF_PERM;
+// Q8_0 has its own instance: all three types Q8_0, not the stamping build; so has the int8-row form; so have the F4 forms:
+// qkv and z of one F4 form, out the same form or the int8-row form (MID_TRIPLES)
 bool types_ok(const MidChainArgs& a) {
     if (a.type_q == kNativeI8Row && a.type_z == kNativeI8Row && a.type_o == kNativeI8Row) return I8ROW_FITS && a.stamps == nullptr;
+    if (f4_type(a.type_q) || f4_type(a.type_z) || f4_type(a.type_o)) {
+        if (!F4_FITS || a.stamps != nullptr || !f4_type(a.type_q) || a.type_z != a.type_q) return false;
+        if (a.type_o == a.type_q) return true;
+        return a.type_o == kNativeI8Row && I8ROW_FITS;
+    }
     if (!type_ok(a.type_q) || !type_ok(a.type_z) || !type_ok(a.type_o)) return false;
     const int n8 = (a.type_q == 8) + (a.type_z == 8) + (a.type_o == 8);
     return n8 == 0 || (n8 == 3 && a.stamps == nullptr);
@@ -628,7 +709,14 @@ bool types_ok(const MidChainArgs& a) {
 
 // One kernel per (window rows, projection types) for the projection type triples of the packs, and the generic one (the
 // types picked at run time) for any other.
-#define MID_TRIPLES X(14, 14, 14) X(23, 21, 12) X(8, 8, 8) X(kNativeI8Row, kNativeI8Row, kNativeI8Row)
+#if MID_F4
+#define MID_TRIPLES_F4                                                                                                    \
+    X(kNativeF4Row, kNativeF4Row, kNativeF4Row) X(kNativeF4Row, kNativeF4Row, kNativeI8Row)                               \
+    X(kNativeF4RowNL, kNativeF4RowNL, kNativeF4RowNL) X(kNativeF4RowNL, kNativeF4RowNL, kNativeI8Row)
+#else
+#define MID_TRIPLES_F4
+#endif
+#define MID_TRIPLES X(14, 14, 14) X(23, 21, 12) X(8, 8, 8) X(kNativeI8Row, kNativeI8Row, kNativeI8Row) MID_TRIPLES_F4
 template <int T>
 MFn mid_pick_t(int q, int z, int o) {
 #define X(a, b, c) if (q == a && z == b && o == c) return k_mid<T, a, b, c, false>;
@@ -744,6 +832,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     p.lay = a.ord;
     p.in_place = a.in_place ? 1 : 0;
     p.rflag = a.rec_flags ? 1 : 0;
+    p.tree_meta = a.tree_meta;
     CUtensorMap stm_map;
     if (!tmap_2d(&stm_map, a.rec.state, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, (uint64_t) R_HV * S, S, (uint64_t) R_HV * S * 4, S, S)) {
         basalt::log::error("basalt", "mid_chain: the state's tensor map failed");

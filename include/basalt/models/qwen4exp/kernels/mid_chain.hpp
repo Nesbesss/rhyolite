@@ -38,6 +38,8 @@ struct MidChainArgs {
     bool in_place = false;
     /// The rec heads start on per-tile readiness flags of their own qkv rows instead of the grid-wide pair count (bitwise).
     bool rec_flags = false;
+    /// Optional device tree metadata [32]: [0] = is_tree (0/1), [1] = pos0, [2..9] = parent[0..7].
+    const int32_t* tree_meta = nullptr;
 };
 constexpr int kMidStampCtas = 170, kMidStampPts = 24;
 

@@ -68,6 +68,13 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, void* g_ready = nullptr);
 
+/// shared_expert_multi without its gate: x's q8_1 rows into `nw.q8_1`, then the projections, so `out` is
+/// down(swiglu(gate, up)), bitwise what shared_expert_multi multiplies by sigmoid(gate input).  For a caller whose
+/// combine applies that factor (dec_moe_combine's shared_gate); every launch is one of shared_expert_multi's, which a
+/// PdlScope may chain.  Not where native_shexp_q6k_ok's one-token path would run (it throws).
+void shared_expert_multi_ungated(int n_tok, const float* x, const NativeSharedWeights& nw, float* gate, float* up,
+                                 float* out, int64_t n_embd, int64_t n_ff, void* stream);
+
 /// shared_expert_multi's projections alone, for a caller that has x's q8_1 rows (native_quantize_q8_1's) in
 /// `nw.q8_1` and applies the per-token gate itself: `out` = down(swiglu(gate, up)), bitwise shared_expert_multi's
 /// before its gate.  With `stream2` (and `join`, an event) the up projection runs there beside the gate projection;

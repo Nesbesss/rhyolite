@@ -614,9 +614,25 @@ private:
     bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
     std::string solo_early_err_;
     bool solo_own_ = false;
+    bool solo_tree_used_ = false;
     basalt::core::Dflash2Drafter::DraftSample solo_sample_{};   // sampling params for exact speculative rejection drafting
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
     basalt::core::DraftCumAdapt solo_cum_drawn_{basalt::core::DraftCumTable::Dflash2Drawn};
+    // --exp block_verify=1: the sampler's accepted count of a block-verified solo window (SamplerParams::block_accepted),
+    // one int of mapped pinned memory made on first use; -1 before each window
+    struct SoloMappedInt {
+        int32_t* h = nullptr;
+        int32_t* d = nullptr;
+        bool failed = false;
+        SoloMappedInt() = default;
+        SoloMappedInt(const SoloMappedInt&) = delete;
+        SoloMappedInt& operator=(const SoloMappedInt&) = delete;
+        ~SoloMappedInt() {
+            if (h != nullptr) (void) cudaFreeHost(h);
+        }
+    };
+    SoloMappedInt solo_bv_;
+    bool solo_bv_ready();
     bool solo_df_pending_ = false;
     bool solo_df_ple_pf_ = false;
     int32_t solo_df_ple_prev_[2] = {0, 0};

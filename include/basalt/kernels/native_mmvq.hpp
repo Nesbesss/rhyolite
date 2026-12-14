@@ -75,6 +75,16 @@ void native_q8_0_mmvq_heads(const void* weights, const void* x_q8_1, float* y, i
 // dense_i8 copies). The planes' chain (native_q8_planes_mmvq) with every block's d_w 1, then the sum times the row's
 // scale: bitwise the same at every column count, and segments the same as their own calls. n_in a multiple of 256.
 constexpr int kNativeI8Row = 1001;
+// 4-bit row-scaled super-blocks (4.5 bpw, load-time conversion of dense_i8): [n_out][n_in / 256] super-blocks of 144 B
+// (16 E4M3 per-16 scales, then 8 x 16 B IQ4_XS-ordered nibble blocks), 256-byte padded, then FP32 row scales [n_out].
+// Value = s_row * 2^-E * S_e4m3 * CB[idx], with E=5 & CB=2*E2M1 for kNativeF4Row and E=8 & CB=IQ4_NL for kNativeF4RowNL.
+constexpr int kNativeF4Row = 1002;
+constexpr int kNativeF4RowNL = 1003;
+constexpr size_t kF4RowSbBytes = 144;
+inline constexpr bool is_f4row(int t) { return t == kNativeF4Row || t == kNativeF4RowNL; }
+inline constexpr size_t f4row_codes_bytes(int64_t n_in, int64_t n_out) {
+    return (((size_t) n_out * (size_t) (n_in / 256) * kF4RowSbBytes) + 255u) & ~size_t(255u);
+}
 void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 /// native_swiglu_quantize_q8_1 of gate/up and then native_i8row_mmvq of it in one launch (each block quantizes the
 /// input into its shared memory): the same bits as the two.  1 to 3 columns, n_in a multiple of 512 up to 8192.

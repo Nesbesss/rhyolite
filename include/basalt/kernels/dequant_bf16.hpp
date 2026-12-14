@@ -24,4 +24,11 @@ void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
 /// The same into FP32 (tests and small tensors).
 void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out, void* stream);
 
+/// 4-bit row-scaled super-blocks (kNativeF4Row, or kNativeF4RowNL with `nl_codebook`: basalt/core/f4_rows.hpp) as the
+/// int8 rows they stand for, for the prompt path's int8 products: `n_out` rows of `n_in` values (a multiple of 256)
+/// from `f4_codes` (16-byte aligned; row r's super-blocks at r * n_in / 256 * 144 bytes, so a slice of rows starts
+/// there) into `out_i8` (16-byte aligned), q = clamp(rint(CB[idx] * S * 2^-E), -127, 127): the bytes of
+/// core::f4row_dequant_i8.  The row scales are the product's to apply.
+void dequant_f4row_i8(const void* f4_codes, int8_t* out_i8, int64_t n_in, int64_t n_out, bool nl_codebook, void* stream);
+
 }  // namespace basalt::kernels

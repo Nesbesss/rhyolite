@@ -82,6 +82,7 @@ struct Verifier::WindowRecorder {
     bool comb_def = false;   // post left the routed experts' combine to the next layer's first read (or flush_comb)
     void flush_comb();
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
+    bool sh_comb = false;   // the fused route wrote the shared expert's gate factor: its rows stay ungated until post's combine
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 
     bool fuse_head_gr = false;
