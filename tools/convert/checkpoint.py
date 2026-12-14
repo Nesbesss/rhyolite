@@ -190,11 +190,17 @@ def _scales(ent) -> np.ndarray:
     return csf_decode(fixed, np.fromfile(ep, dtype="<u4", count=n, offset=eo))
 
 
+SOURCE_KINDS = ("bf16", "f16", "fp8b")     # expert matrices held as values (rounded by the converter), not NVFP4
+
+
 def _source_matrix(ent):
-    """A BF16 or block-FP8 expert matrix as float32, or a message when it holds a non-finite value."""
+    """A BF16, F16 or block-FP8 expert matrix as float32, or a message when it holds a non-finite value."""
     if ent[0] == "bf16":
         _, (wp, wo, (rows, cols)) = ent
         x = S._bf16_to_f32(np.fromfile(wp, dtype="<u2", count=rows * cols, offset=wo).reshape(rows, cols))
+    elif ent[0] == "f16":
+        _, (wp, wo, (rows, cols)) = ent
+        x = np.fromfile(wp, dtype="<f2", count=rows * cols, offset=wo).reshape(rows, cols).astype(np.float32)
     else:
         _, (wp, wo, (rows, cols)), (sp, so, sdt) = ent
         sshape = (-(-rows // FP8_BLOCK), -(-cols // FP8_BLOCK))
@@ -218,7 +224,7 @@ def _expert_job(args):
     for e in range(n):
         parts, tail = [], []
         for r, ent in enumerate(entries[e]):
-            if ent[0] in ("bf16", "fp8b"):     # a BF16 or block-FP8 matrix, quantized here
+            if ent[0] in SOURCE_KINDS:     # a BF16, F16 or block-FP8 matrix, quantized here
                 x = _source_matrix(ent)
                 if isinstance(x, str):
                     return x
@@ -301,6 +307,211 @@ def expert_stats(path: str, n_layers: int, n_expert: int, hidden: int, ff: int):
     return out
 
 
+EXPERT_ROLES = ("gate_proj", "up_proj", "down_proj")
+
+
+def expert_shapes(h: int, ff: int) -> dict:
+    return {"gate_proj": (ff, h), "up_proj": (ff, h), "down_proj": (h, ff)}
+
+
+def expert_source_layer(ck: Checkpoint, l: int, n_expert: int, shapes: dict):
+    """Layer l's routed experts as values to round here, reading only that layer's tensor headers (so a checkpoint whose
+    other layers' shards are absent serves too): per-expert `{e}.{role}.weight` BF16 or F16 matrices, transformers' fused
+    `experts.gate_up_proj` [E, 2 ff, h] (gate rows, then up rows) and `experts.down_proj` [E, h, ff] in BF16 or F16, or
+    Qwen's block FP8 (per-expert E4M3 matrices with one `weight_scale_inv` per 128 x 128 block).  None when the layer's
+    experts are NVFP4 (or absent); else [expert] = {role: ("bf16" | "f16", (path, offset, (rows, cols))) or
+    ("fp8b", (path, offset, (rows, cols)), (scale path, scale offset, scale dtype))}."""
+    ff, h = shapes["gate_proj"]
+    p = f"model.language_model.layers.{l}.mlp.experts."
+    w0 = ck.t.get(p + "0.gate_proj.weight")
+    if p + "0.gate_proj.weight_scale_inv" in ck.t:     # Qwen's FP8 release
+        layer = []
+        for e in range(n_expert):
+            ex = {}
+            for r in EXPERT_ROLES:
+                n = f"{p}{e}.{r}.weight"
+                rows, cols = shapes[r]
+                ck.need(n, "F8_E4M3", shapes[r])
+                si = f"{p}{e}.{r}.weight_scale_inv"
+                if si not in ck.t or ck.t[si][2] not in ("F32", "BF16") or \
+                        ck.t[si][3] != [-(-rows // FP8_BLOCK), -(-cols // FP8_BLOCK)]:
+                    raise S.ConvertError(f"{si}: expected an F32 [{-(-rows // FP8_BLOCK)}, {-(-cols // FP8_BLOCK)}] block scale")
+                ex[r] = ("fp8b", (ck.t[n][0], ck.t[n][1], shapes[r]), (ck.t[si][0], ck.t[si][1], ck.t[si][2]))
+            layer.append(ex)
+        return layer
+    if p + "gate_up_proj" in ck.t:
+        gu, dn = ck.t[p + "gate_up_proj"], ck.t.get(p + "down_proj")
+        if dn is None:
+            raise S.ConvertError(f"the checkpoint has {p}gate_up_proj and no {p}down_proj")
+        dt = gu[2]
+        for t, shp, nm in ((gu, [n_expert, 2 * ff, h], "gate_up_proj"), (dn, [n_expert, h, ff], "down_proj")):
+            if t[2] not in ("BF16", "F16") or t[2] != dt or t[3] != shp:
+                raise S.ConvertError(f"{p}{nm} is {t[2]} {t[3]}, expected {dt if dt in ('BF16', 'F16') else 'BF16'} {shp}")
+        kind = dt.lower()
+        layer = []
+        for e in range(n_expert):
+            gb = gu[1] + e * 2 * ff * h * 2
+            layer.append({"gate_proj": (kind, (gu[0], gb, (ff, h))),
+                          "up_proj": (kind, (gu[0], gb + ff * h * 2, (ff, h))),
+                          "down_proj": (kind, (dn[0], dn[1] + e * h * ff * 2, (h, ff)))})
+        return layer
+    if w0 is None or w0[2] not in ("BF16", "F16"):
+        return None
+    dt = w0[2]
+    layer = []
+    for e in range(n_expert):
+        ex = {}
+        for r in EXPERT_ROLES:
+            n = f"{p}{e}.{r}.weight"
+            ck.need(n, dt, shapes[r])
+            ex[r] = (dt.lower(), (ck.t[n][0], ck.t[n][1], shapes[r]))
+        layer.append(ex)
+    return layer
+
+
+# ------------------------------------------------------------------ routed experts as Q6_K or Q8_0 (--experts-hi)
+# A layer named by --experts-hi keeps its experts in a ggml type the engine's native expert path reads beside NVFP4
+# (src/kernels/cpu/native_expert.cpp native_fmt): a blob is gate rows [ff][h] | up rows [ff][h] | down rows [h][ff], each
+# row whole ggml blocks, and no scale tail; its experts.layout line names the type as gu_type and d_type.
+HI_TYPES = {"q6_k": ("Q6_K", 14, 256, 210), "q8_0": ("Q8_0", 8, 32, 34)}      # name, ggml id, values / block, bytes / block
+HI_TYPE_IDS = {v[1]: k for k, v in HI_TYPES.items()}
+HI_METHOD = {"Q6_K": "ggml block_q6_K rows (blocks of 256): per 16 values the least-squares scale from the signed-max "
+                     "grid, 8-bit group scales against one fp16 super-scale, values re-rounded against the stored scales",
+             "Q8_0": "ggml block_q8_0 rows (blocks of 32): fp16 d = amax / 127, values rounded half away from zero"}
+HI_SPLICE_MISMATCH = 0.5      # a source matrix this far (relative RMS) from the pack's copy is another model's or layer's
+
+
+def parse_layer_spec(text, n_layers: int, flag: str = "--experts-hi") -> list[int]:
+    """`0,1,38,39` or `0-3,36-39` (indices and inclusive ranges, any order, repeats merged) -> sorted layer ids, each
+    below n_layers."""
+    out = set()
+    parts = [x.strip() for x in str(text or "").split(",")]
+    if not any(parts):
+        raise S.ConvertError(f"{flag}: no layers given")
+    for part in parts:
+        if not part:
+            raise S.ConvertError(f"{flag} {text}: an empty item")
+        m = re.fullmatch(r"(\d+)(?:\s*-\s*(\d+))?", part)
+        if not m:
+            raise S.ConvertError(f"{flag} {text}: '{part}' is neither a layer nor a range lo-hi")
+        lo, hi = int(m.group(1)), int(m.group(2) if m.group(2) is not None else m.group(1))
+        if hi < lo:
+            raise S.ConvertError(f"{flag} {text}: the range {part} runs backwards")
+        if hi >= n_layers:
+            raise S.ConvertError(f"{flag} {text}: layer {hi} does not exist (the model has layers 0-{n_layers - 1})")
+        out.update(range(lo, hi + 1))
+    return sorted(out)
+
+
+def hi_type(name: str) -> tuple:
+    if name not in HI_TYPES:
+        raise S.ConvertError(f"--experts-hi-type {name}: q6_k or q8_0")
+    return HI_TYPES[name]
+
+
+def hi_row_bytes(name: str, n: int) -> int:
+    ty, _, blk, size = hi_type(name)
+    if n % blk:
+        raise S.ConvertError(f"{ty} experts need rows of whole {blk}-value blocks; a row here has {n} values")
+    return n // blk * size
+
+
+def hi_blob_bytes(name: str, h: int, ff: int) -> int:
+    """One expert's blob as native_fmt sizes it: gate and up [ff] rows of h values, down [h] rows of ff, no tail."""
+    if h % 256:      # the GPU expert kernels (native_expert_supported) read 256-value superblocks of the input row
+        raise S.ConvertError(f"{hi_type(name)[0]} experts need a hidden size that is a multiple of 256, not {h}")
+    return 2 * ff * hi_row_bytes(name, h) + h * hi_row_bytes(name, ff)
+
+
+def hi_matrix(x: np.ndarray, name: str) -> bytes:
+    """A float32 matrix [rows][cols] (cols whole blocks) as rows of the ggml type."""
+    return S.q6_k(x) if name == "q6_k" else S.q8_0(x)
+
+
+def blob_matrices(raw: np.ndarray, gt: int, dt: int, ut: int, h: int, ff: int):
+    """An expert blob of the engine's layout -> its (gate [ff, h], up [ff, h], down [h, ff]) values as float32, or None
+    for a type this module cannot decode (it is then not compared)."""
+    import ggufq
+    raw = np.asarray(raw, np.uint8)
+    if NVFP4 in (gt, dt, ut):
+        if not gt == dt == ut == NVFP4:
+            return None
+        g, d = S.nvfp4_row_bytes(h), S.nvfp4_row_bytes(ff)
+        tail = raw[-S.NVFP4_TAIL:].view("<f4")
+        cuts = [(0, ff, h, g), (ff * g, ff, h, g), (2 * ff * g, h, ff, d)]
+        return tuple(nvfp4_values(raw[o:o + rows * rb], rows, cols) * tail[i]
+                     for i, (o, rows, cols, rb) in enumerate(cuts))
+    out, at = [], 0
+    for ty, rows, cols in ((gt, ff, h), (ut, ff, h), (dt, h, ff)):
+        try:
+            q = ggufq.GGMLQuantizationType(ty)
+            blk, size = ggufq.GGML_QUANT_SIZES[q]
+        except (ValueError, KeyError):
+            return None
+        if cols % blk:
+            return None
+        n = rows * cols // blk * size
+        try:
+            out.append(ggufq.dequantize(raw[at:at + n], q).reshape(rows, cols).astype(np.float32))
+        except NotImplementedError:
+            return None
+        at += n
+    return tuple(out)
+
+
+def nvfp4_values(raw: np.ndarray, rows: int, cols: int) -> np.ndarray:
+    """Basalt's NVFP4 rows (nvfp4_rows) -> E2M1 code x UE4M3 sub-block scale, float32 [rows, cols], before the matrix
+    scale.  A scale byte's sign bit is ignored and 0x7F reads as 0, as the kernels read it."""
+    b = np.asarray(raw, np.uint8).reshape(rows, cols // 64, 36)
+    s = b[..., :4] & np.uint8(0x7F)
+    sc = np.where(s == 0x7F, np.float32(0), E4M3[s])                          # [rows, blocks, 4]
+    q = b[..., 4:].reshape(rows, cols // 64, 4, 8)
+    v = np.concatenate([E2M1[q & np.uint8(15)], E2M1[q >> np.uint8(4)]], axis=-1)   # value j low nibble, j + 8 high
+    return (v * sc[..., None]).reshape(rows, cols)
+
+
+def _hi_job(args):
+    """Experts [s, s + n) of one layer as Q6_K / Q8_0 blobs.  `base` = (path, offset of expert s's blob, gt, dt, ut, h,
+    ff, blob) compares each source matrix with that pack's copy.  Returns (bytes, per expert and matrix (sum x^2, sum of
+    the new rounding's squared error, the same for the pack's copy or -1)), or a message."""
+    import ggufq
+    entries, n, name, base = args
+    qtype = ggufq.GGMLQuantizationType(HI_TYPES[name][1])
+    out, stats = [], []
+    for e in range(n):
+        old = None
+        if base is not None:
+            bp, bo, gt, dt, ut, h, ff, blob = base
+            old = blob_matrices(np.fromfile(bp, dtype=np.uint8, count=blob, offset=bo + e * blob), gt, dt, ut, h, ff)
+        for r, ent in enumerate(entries[e]):
+            x = _source_matrix(ent)
+            if isinstance(x, str):
+                return x
+            q = hi_matrix(x, name)
+            out.append(q)
+            back = ggufq.dequantize(np.frombuffer(q, np.uint8), qtype).reshape(x.shape)
+            x64 = x.astype(np.float64)
+            stats.append((float(np.sum(x64 * x64)), float(np.sum((back - x64) ** 2)),
+                          -1.0 if old is None else float(np.sum((old[r].astype(np.float64) - x64) ** 2))))
+    return b"".join(out), stats
+
+
+def _layer_job(args):
+    """_expert_job for an NVFP4 group, _hi_job for a ("hi", layer, args) one (the result tagged with its layer)."""
+    if isinstance(args, tuple) and len(args) == 3 and isinstance(args[0], str) and args[0] == "hi":
+        r = _hi_job(args[2])
+        return r if isinstance(r, str) else (args[1], r)
+    return _expert_job(args)
+
+
+def snr_db(signal: float, noise: float) -> float:
+    """10 log10(sum x^2 / sum err^2), rounded to 0.01 dB; None when either sum is not positive (an exact copy, or
+    zeros: JSON has no infinity)."""
+    if noise <= 0 or signal <= 0:
+        return None
+    return round(10.0 * float(np.log10(signal / noise)), 2)
+
+
 class CheckpointExperts:
     """The `experts` section from the checkpoint's per-expert NVFP4 tensors (`input_scale` is not used), kept as
     NVFP4_PLANES blocks: codes and scales unchanged, the nibbles moved into 64-value blocks, and the FP32 scale tail
@@ -308,12 +519,16 @@ class CheckpointExperts:
 
     ROLES = ("gate_proj", "up_proj", "down_proj")
 
-    def __init__(self, ck: Checkpoint, stats: str | None = None, device: str = "cpu", batch: int = 32):
+    def __init__(self, ck: Checkpoint, stats: str | None = None, device: str = "cpu", batch: int = 32,
+                 hi_layers=(), hi_name: str = "q6_k"):
+        """`hi_layers`: the layers whose experts are rounded to `hi_name` (q6_k or q8_0) instead of NVFP4 (a BF16, F16 or
+        FP8 checkpoint's only)."""
         tc = ck.text
         self.ck = ck
         self.n_layers, self.n_expert = int(tc["num_hidden_layers"]), int(tc["num_experts"])
         h, ff = int(tc["hidden_size"]), int(tc["moe_intermediate_size"])
-        shapes = {"gate_proj": (ff, h), "up_proj": (ff, h), "down_proj": (h, ff)}
+        self.h, self.ff = h, ff
+        shapes = expert_shapes(h, ff)
         self.blob = 2 * ff * S.nvfp4_row_bytes(h) + h * S.nvfp4_row_bytes(ff) + S.NVFP4_TAIL
         self.gu_type = self.d_type = NVFP4
         known = {f"{r}.{k}" for r in self.ROLES for k in ("weight", "weight_scale", "weight_scale_2", "input_scale",
@@ -327,7 +542,8 @@ class CheckpointExperts:
         self.entries, self.csf = [], False
         self.quantized = self._bf16_source(shapes)
         self.source_form = None if not self.quantized else \
-            "fp8" if any(ex[r][0] == "fp8b" for ex in self.quantized[0] for r in self.ROLES) else "bf16"
+            "fp8" if any(ex[r][0] == "fp8b" for ex in self.quantized[0] for r in self.ROLES) else \
+            "f16" if self.quantized[0][0]["gate_proj"][0] == "f16" else "bf16"
         for l in range(self.n_layers):
             layer = []
             for e in range(self.n_expert):
@@ -345,9 +561,23 @@ class CheckpointExperts:
                     ex.append(((w[0], w[1], w[3]), sc, (t[0], t[1])))
                 layer.append(ex)
             self.entries.append(layer)
-        self.layout = [(l, self.gu_type, self.d_type, l * self.blob * self.n_expert, self.blob)
-                       for l in range(self.n_layers)]
-        self.total = self.n_layers * self.n_expert * self.blob
+        self.hi = sorted(set(int(l) for l in hi_layers))
+        self.hi_name = hi_name
+        self.hi_stats = {}          # layer -> [sum x^2, sum of the rounding's squared error], filled as the layers are made
+        if self.hi:
+            if not self.quantized:
+                raise S.ConvertError("--experts-hi rounds BF16, F16 or FP8 experts; these experts are NVFP4 already "
+                                     "(use --splice PACK --experts-hi with a BF16 or FP8 checkpoint)")
+            if self.hi[0] < 0 or self.hi[-1] >= self.n_layers:
+                raise S.ConvertError(f"--experts-hi: layer {self.hi[-1]} does not exist (layers 0-{self.n_layers - 1})")
+            hi_blob = hi_blob_bytes(hi_name, h, ff)
+            hi_id = hi_type(hi_name)[1]
+        self.layout, at = [], 0
+        for l in range(self.n_layers):
+            gt, blob = (hi_id, hi_blob) if l in self.hi else (NVFP4, self.blob)
+            self.layout.append((l, gt, gt, at, blob))
+            at += blob * self.n_expert
+        self.total = at
         self.stats = None if stats is None else expert_stats(stats, self.n_layers, self.n_expert, h, ff)
         if self.stats is not None and not self.quantized:
             raise S.ConvertError("--expert-stats weighs the rounding of BF16 or FP8 experts; these experts are NVFP4 already")
@@ -356,59 +586,15 @@ class CheckpointExperts:
             raise S.ConvertError("--expert-device cuda rounds BF16 or FP8 experts; these experts are NVFP4 already")
 
     def _bf16_source(self, shapes):
-        """The experts of a BF16 checkpoint, to be quantized to NVFP4 here: per-expert `{e}.{role}.weight` BF16 matrices,
-        or transformers' fused `experts.gate_up_proj` [E, 2 ff, h] (gate rows, then up rows) and `experts.down_proj`
-        [E, h, ff].  Returns None when the checkpoint's experts are NVFP4; else [layer][expert][role] = ("bf16",
-        (path, offset, (rows, cols)))."""
-        ck, ff = self.ck, shapes["gate_proj"][0]
+        """The experts of a BF16, F16 or block-FP8 checkpoint, to be quantized here (see expert_source_layer).  Returns
+        None when the checkpoint's experts are NVFP4; else [layer][expert][role] = an expert_source_layer entry."""
         out = []
         for l in range(self.n_layers):
-            p = f"model.language_model.layers.{l}.mlp.experts."
-            fused = p + "gate_up_proj" in ck.t
-            per = p + "0.gate_proj.weight" in ck.t and ck.t[p + "0.gate_proj.weight"][2] == "BF16"
-            fp8 = p + "0.gate_proj.weight_scale_inv" in ck.t
-            if fp8:     # Qwen's FP8 release: per-expert E4M3 matrices with 128 x 128 block scales, quantized to NVFP4 here
-                layer = []
-                for e in range(self.n_expert):
-                    ex = {}
-                    for r in self.ROLES:
-                        n = f"{p}{e}.{r}.weight"
-                        rows, cols = shapes[r]
-                        ck.need(n, "F8_E4M3", shapes[r])
-                        si = f"{p}{e}.{r}.weight_scale_inv"
-                        if si not in ck.t or ck.t[si][2] not in ("F32", "BF16") or \
-                                ck.t[si][3] != [-(-rows // FP8_BLOCK), -(-cols // FP8_BLOCK)]:
-                            raise S.ConvertError(f"{si}: expected an F32 [{-(-rows // FP8_BLOCK)}, {-(-cols // FP8_BLOCK)}] block scale")
-                        ex[r] = ("fp8b", (ck.t[n][0], ck.t[n][1], shapes[r]), (ck.t[si][0], ck.t[si][1], ck.t[si][2]))
-                    layer.append(ex)
-                out.append(layer)
-                continue
-            if not fused and not per:
+            layer = expert_source_layer(self.ck, l, self.n_expert, shapes)
+            if layer is None:
                 if out:
                     raise S.ConvertError(f"layer {l} has NVFP4 experts after BF16 ones")
                 return None
-            layer = []
-            if fused:
-                gu, dn = ck.t[p + "gate_up_proj"], ck.t[p + "down_proj"] if p + "down_proj" in ck.t else None
-                if dn is None:
-                    raise S.ConvertError(f"the checkpoint has {p}gate_up_proj and no {p}down_proj")
-                h = shapes["gate_proj"][1]
-                for t, shp, nm in ((gu, [self.n_expert, 2 * ff, h], "gate_up_proj"), (dn, [self.n_expert, h, ff], "down_proj")):
-                    if t[2] != "BF16" or t[3] != shp:
-                        raise S.ConvertError(f"{p}{nm} is {t[2]} {t[3]}, expected BF16 {shp}")
-                for e in range(self.n_expert):
-                    gb = gu[1] + e * 2 * ff * h * 2
-                    layer.append({"gate_proj": ("bf16", (gu[0], gb, (ff, h))),
-                                  "up_proj": ("bf16", (gu[0], gb + ff * h * 2, (ff, h))),
-                                  "down_proj": ("bf16", (dn[0], dn[1] + e * h * ff * 2, (h, ff)))})
-            else:
-                for e in range(self.n_expert):
-                    ex = {}
-                    for r in self.ROLES:
-                        n = f"{p}{e}.{r}.weight"
-                        ck.need(n, "BF16", shapes[r])
-                        ex[r] = ("bf16", (ck.t[n][0], ck.t[n][1], shapes[r]))
-                    layer.append(ex)
             out.append(layer)
         return out
 
@@ -447,10 +633,13 @@ class CheckpointExperts:
     def layout_text(self) -> bytes:
         return S.nvfp4_layout_text(self.n_expert, self.total, self.layout)
 
-    def jobs(self, group: int):
-        for l in range(self.n_layers):
+    def jobs(self, group: int, layers=None):
+        for l in (range(self.n_layers) if layers is None else layers):
             for s in range(0, self.n_expert, group):
                 n = min(group, self.n_expert - s)
+                if l in self.hi:     # Q6_K / Q8_0, plain rounding (the statistics weigh NVFP4 scales only)
+                    yield "hi", l, (self.entries[l][s:s + n], n, self.hi_name, None)
+                    continue
                 if self.stats is None:
                     yield self.entries[l][s:s + n], n
                     continue
@@ -460,20 +649,41 @@ class CheckpointExperts:
 
     def chunks(self, pool, group: int | None = None, depth: int = 32):
         if self.device == "cuda":
-            yield from self._cuda_chunks(pool)
+            yield from self._cuda_chunks(pool, group or 32, depth)
             return
-        for b in bounded_imap(pool, _expert_job, self.jobs(group or 32), depth):
+        yield from self._cpu_chunks(pool, group or 32, depth)
+
+    def _cpu_chunks(self, pool, group: int, depth: int, layers=None):
+        for b in bounded_imap(pool, _layer_job, self.jobs(group, layers), depth):
             if isinstance(b, str):
                 raise S.ConvertError(b)
+            if isinstance(b, tuple):     # a Q6_K / Q8_0 layer's experts and their rounding error
+                l, (data, stats) = b
+                acc = self.hi_stats.setdefault(l, [0.0, 0.0])
+                for x2, e2, _ in stats:
+                    acc[0] += x2
+                    acc[1] += e2
+                b = data
             yield b
 
+    def hi_record(self) -> dict | None:
+        """meta.experts_hi for a pack made with --experts-hi."""
+        if not self.hi:
+            return None
+        ty = hi_type(self.hi_name)[0]
+        return {"layers": {str(l): ty for l in self.hi}, "method": {ty: HI_METHOD[ty]}, "source": self.source_form,
+                "snr_db": {str(l): snr_db(*self.hi_stats[l]) for l in self.hi if l in self.hi_stats},
+                "other_layers": "NVFP4 (" + self.repack_text() + ")"}
 
-    def _cuda_chunks(self, pool):
+    def _cuda_chunks(self, pool, group: int = 32, depth: int = 32):
         """The experts rounded on the GPU (nvfp4_gptq_cuda), a layer at a time and `batch` experts of a role at once;
-        the pool reads the matrices."""
+        the pool reads the matrices.  A --experts-hi layer is rounded on the pool's CPUs."""
         import nvfp4_gptq_cuda as G
         st = self.stats
         for l in range(self.n_layers):
+            if l in self.hi:
+                yield from self._cpu_chunks(pool, group, depth, [l])
+                continue
             got = [[None] * 3 for _ in range(self.n_expert)]
             for r in range(3):
                 for s in range(0, self.n_expert, self.batch):
