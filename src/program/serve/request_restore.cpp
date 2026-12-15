@@ -283,6 +283,7 @@ Flow Request::restore() {
             if (admitted)
                 basalt::log::info("basalt serve", "conversation cache: RAM short for a %lld-token image; the mapped "
                                   "experts view given back, and it fits", (long long) on_disk.tokens);
+            else admitted = runtime_.admit_after_writer(need, floor, &why);
         }
         if (!admitted) {
             basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s",

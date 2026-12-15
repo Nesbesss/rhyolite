@@ -131,8 +131,12 @@ public:
     void refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);
     /// A capture was admitted: an episode of refusals ends, with one summary line.
     void parking_admitted();
-    /// capture_admit, then refuse_parking or parking_admitted by its verdict.
+    /// capture_admit, then refuse_parking or parking_admitted by its verdict. Short of RAM, it first gives the mapped
+    /// experts view back, then waits for the disk writer (admit_after_writer).
     bool admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes);
+    /// Short of RAM while other conversations' images still wait in it for the disk writer: asks again as they leave,
+    /// which is shorter than reading a long conversation again.  False: none waits, or still short.
+    bool admit_after_writer(uint64_t need, uint64_t floor, basalt::core::Admission* why);
     virtual bool park_current(size_t held, int64_t kept) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
@@ -282,7 +286,8 @@ public:
     basalt::core::ConversationStore disk{};
     virtual int64_t disk_min_tokens() const = 0;
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
-    static constexpr uint64_t kDiskQueueCap = 4ull << 30;   // images waiting for the writer, in RAM
+    static constexpr uint64_t kDiskQueueCap = 10ull << 30;  // images waiting for the writer, in RAM; admission keeps the floor
+                                                            // free, and a long context's single image must fit under it
     uint64_t disk_floor{};
     bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
     int64_t pp_total{};
